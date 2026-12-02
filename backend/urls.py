@@ -27,7 +27,7 @@ urlpatterns = [
     # ------------------------------------------------------------------ #
     #  Admin & API                                                         #
     # ------------------------------------------------------------------ #
-    path('admin/', admin.site.urls),
+    path('rFBak45FcG3SMFatnlL198CLL7evEyPynyXsZWoPBXE/', admin.site.urls),
     path('api/', include('api.urls')),
 
     # ------------------------------------------------------------------ #
@@ -53,15 +53,17 @@ urlpatterns = [
     path('api/redoc/', SpectacularRedocView.as_view(url_name='schema'), name='redoc'),
 
     # ------------------------------------------------------------------ #
-    #  Fichiers MEDIA — servis par Django (dev & prod)                     #
-    #  Utilise django.views.static.serve directement pour contourner la   #
-    #  restriction DEBUG=True imposée par le helper static().              #
-    #  NOTE : En production réelle (Cloudinary/S3), supprimer cette       #
-    #  route : les fichiers seront hébergés sur un CDN externe.           #
+    #  Fichiers MEDIA — uniquement en développement                       #
+    #  En production, les médias sont servis par le stockage externe       #
+    #  (S3/CloudFront), jamais par MEDIA_ROOT via Django.                   #
     # ------------------------------------------------------------------ #
-    re_path(
-        r'^media/(?P<path>.*)$',
-        serve,
-        {'document_root': settings.MEDIA_ROOT, 'show_indexes': False},
-    ),
 ]
+
+if settings.DEBUG:
+    urlpatterns += [
+        re_path(
+            r'^media/(?P<path>.*)$',
+            serve,
+            {'document_root': settings.MEDIA_ROOT, 'show_indexes': False},
+        ),
+    ]

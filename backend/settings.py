@@ -13,6 +13,8 @@ https://docs.djangoproject.com/en/6.0/ref/settings/
 from datetime import timedelta
 from pathlib import Path
 import os
+import secrets
+from django.core.exceptions import ImproperlyConfigured
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -38,7 +40,19 @@ if env_file.exists():
 DEBUG = os.getenv('DJANGO_DEBUG', 'False').lower() in ('true', '1', 'yes')
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = os.getenv('DJANGO_SECRET_KEY', 'django-insecure-prod-key-change-in-env-file-accessoires-exclusifs!')
+SECRET_KEY = os.getenv('DJANGO_SECRET_KEY')
+if not SECRET_KEY:
+    if DEBUG:
+        SECRET_KEY = secrets.token_urlsafe(50)
+    else:
+        raise ImproperlyConfigured(
+            "DJANGO_SECRET_KEY must be set to a unique, random value in production."
+        )
+elif not DEBUG and (len(SECRET_KEY) < 50 or SECRET_KEY.startswith('django-insecure')):
+    raise ImproperlyConfigured(
+        "DJANGO_SECRET_KEY must contain at least 50 characters and must not be a "
+        "Django insecure default in production."
+    )
 
 
 allowed_hosts_env = os.getenv('ALLOWED_HOSTS')
@@ -179,7 +193,8 @@ import dj_database_url
 DATABASES = {
     'default': dj_database_url.config(
         default=f"sqlite:///{BASE_DIR / 'db.sqlite3'}",
-        conn_max_age=600
+        conn_max_age=600,
+        conn_health_checks=True,
     )
 }
 
@@ -785,5 +800,4 @@ if _sys.version_info >= (3, 14):
 
     # Un seul patch sur BaseContext suffit : Context et RequestContext héritent de lui
     _ctx.BaseContext.__copy__ = _basecontext_copy
-
 
