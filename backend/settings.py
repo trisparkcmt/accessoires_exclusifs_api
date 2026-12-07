@@ -384,8 +384,8 @@ REST_FRAMEWORK = {
         'password_reset_ip': '10/hour',
         'password_reset_email': '3/hour',
         'change_email': '3/hour',
-        'ia_anon': '5/hour',
-        'ia_user': '30/day',
+        'ia_anon': '30/hour',
+        'ia_user': '60/day',
     },
     'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
 }

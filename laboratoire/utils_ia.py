@@ -1164,6 +1164,218 @@ def _appel_provider_gemini(prompt_utilisateur, system_prompt):
     return response.text.strip()
 
 
+def _extraire_budget_prompt(prompt_utilisateur):
+    """Extrait un budget explicite du prompt même si le modèle oublie le champ budget_max_fcfa."""
+    if not isinstance(prompt_utilisateur, str):
+        return 0
+
+    prompt = prompt_utilisateur.lower().replace(" ", "")
+    motifs = (
+        r'(\d+)fcfa',
+        r'(\d+)f',
+        r'(\d+)francs?',
+    )
+    for motif in motifs:
+        correspondances = re.findall(motif, prompt)
+        if correspondances:
+            try:
+                return float(correspondances[-1])
+            except (TypeError, ValueError):
+                pass
+    return 0
+
+
+def verifier_budget_reponse(reponse_dict, prompt_utilisateur=''):
+    """Vérifie les prix réels et remplace une proposition hors budget par une alternative."""
+    if not isinstance(reponse_dict, dict):
+        return reponse_dict
+
+    try:
+        budget = float(reponse_dict.get('budget_max_fcfa') or 0)
+    except (TypeError, ValueError):
+        budget = 0
+
+    if budget <= 0:
+        budget = _extraire_budget_prompt(prompt_utilisateur)
+    if budget <= 0:
+        return reponse_dict
+
+    reponse_dict['budget_max_fcfa'] = int(round(budget))
+
+    flacon_id = reponse_dict.get('flacon_id', 0)
+    essences = reponse_dict.get('essences_pre_faites', []) or []
+    est_creation = bool(flacon_id) and bool(essences)
+
+    if est_creation:
+        try:
+            flacon = Flacon.objects.get(id=flacon_id, actif=True)
+            cout = float(flacon.prix_unitaire)
+            for essence_data in essences:
+                essence_id = essence_data.get('id') if isinstance(essence_data, dict) else None
+                quantite = float(essence_data.get('quantite_ml', 0) or 0) if isinstance(essence_data, dict) else 0
+                if essence_id:
+                    cout += float(Essence.objects.filter(id=essence_id, actif=True).values_list('prix_par_ml', flat=True).first() or 0) * quantite
+        except (Flacon.DoesNotExist, TypeError, ValueError):
+            cout = budget + 1
+
+        if cout <= budget:
+            print(f"[BUDGET IA] Création compatible: {cout:.2f} FCFA <= {budget:.2f} FCFA", flush=True)
+            return reponse_dict
+
+    if est_creation:
+        essences_ids = [
+            essence_data.get('id')
+            for essence_data in essences
+            if isinstance(essence_data, dict) and essence_data.get('id')
+        ]
+        essences_detail = list(Essence.objects.filter(id__in=essences_ids, actif=True))
+
+        quantite_demandee = reponse_dict.get('quantite_demandee_ml', 0)
+        try:
+            quantite_demandee = int(quantite_demandee or 0)
+        except (TypeError, ValueError):
+            quantite_demandee = 0
+
+        flacons_compatibles = list(
+            Flacon.objects.filter(actif=True).order_by('-contenance_ml')
+        )
+        if quantite_demandee > 0:
+            plus_proches = sorted(
+                flacons_compatibles,
+                key=lambda flacon: (abs(flacon.contenance_ml - quantite_demandee), flacon.contenance_ml),
+            )
+        else:
+            plus_proches = flacons_compatibles
+
+        creation_trouvee = None
+        cout_creation_trouvee = None
+
+        essences_uniques = []
+        vus = set()
+        for essence_data in essences:
+            if not isinstance(essence_data, dict):
+                continue
+            essence_id = essence_data.get('id')
+            if essence_id in vus:
+                continue
+            vus.add(essence_id)
+            essences_uniques.append(essence_data)
+
+        for flacon_candidat in plus_proches:
+            volume_cible = round(float(flacon_candidat.contenance_ml) * 0.45, 2)
+            cout_candidat = float(flacon_candidat.prix_unitaire)
+            essences_candidat = []
+
+            if essences_uniques:
+                total_proportionnel = sum(
+                    float(item.get('quantite_ml', 1) or 1)
+                    for item in essences_uniques
+                )
+            else:
+                total_proportionnel = 0
+
+            total_attribue = 0.0
+            for index, essence_data in enumerate(essences_uniques):
+                essence_obj = next(
+                    (essence for essence in essences_detail if essence.id == essence_data.get('id')),
+                    None,
+                )
+                if essence_obj is None:
+                    continue
+
+                if index == len(essences_uniques) - 1:
+                    quantite_candidat = round(volume_cible - total_attribue, 2)
+                else:
+                    proportion = float(essence_data.get('quantite_ml', 1) or 1) / total_proportionnel
+                    quantite_candidat = round(volume_cible * proportion, 2)
+                    total_attribue += quantite_candidat
+
+                cout_candidat += float(essence_obj.prix_par_ml) * quantite_candidat
+                essences_candidat.append({'id': essence_obj.id, 'quantite_ml': quantite_candidat})
+
+            if cout_candidat <= budget:
+                creation_trouvee = flacon_candidat
+                cout_creation_trouvee = cout_candidat
+                reponse_dict['flacon_id'] = flacon_candidat.id
+                reponse_dict['quantite_demandee_ml'] = flacon_candidat.contenance_ml
+                reponse_dict['essences_pre_faites'] = essences_candidat
+                reponse_dict['ingredients_sur_mesure'] = []
+                reponse_dict['parfums_existants_recommandes'] = []
+                reponse_dict['accessoires'] = []
+                reponse_dict['diffuseurs'] = []
+                if creation_trouvee.contenance_ml == quantite_demandee:
+                    reponse_dict['message'] = (
+                        f"J'ai trouvé une création adaptée dans votre budget de {int(round(budget))} FCFA."
+                        if re.search(r'[éèêàùç]', prompt_utilisateur.lower())
+                        else f"I found a suitable creation within your budget of {int(round(budget))} FCFA."
+                    )
+                else:
+                    reponse_dict['message'] = (
+                        f"La contenance demandée dépasse votre budget. Je peux vous proposer une création de {creation_trouvee.contenance_ml} ml pour environ {int(round(cout_creation_trouvee))} FCFA."
+                        if re.search(r'[éèêàùç]', prompt_utilisateur.lower())
+                        else f"The requested size exceeds your budget. I can propose a {creation_trouvee.contenance_ml} ml creation for approximately {int(round(cout_creation_trouvee))} FCFA."
+                    )
+                print(
+                    f"[BUDGET IA] Alternative sur-mesure: flacon {creation_trouvee.contenance_ml} ml, cout {cout_creation_trouvee:.2f} FCFA <= {budget:.2f} FCFA",
+                    flush=True,
+                )
+                return reponse_dict
+
+        flacon_minimum = min(
+            (flacon for flacon in flacons_compatibles if flacon.contenance_ml > 0),
+            key=lambda flacon: flacon.contenance_ml,
+            default=None,
+        )
+        minimum_cout = None
+        if flacon_minimum is not None:
+            volume_minimum = round(float(flacon_minimum.contenance_ml) * 0.45, 2)
+            minimum_cout = float(flacon_minimum.prix_unitaire)
+            essence_prix_minimum = [essence.prix_par_ml for essence in essences_detail]
+            if essence_prix_minimum:
+                minimum_cout += float(min(essence_prix_minimum)) * volume_minimum
+
+        reponse_dict['flacon_id'] = 0
+        reponse_dict['essences_pre_faites'] = []
+        reponse_dict['ingredients_sur_mesure'] = []
+        reponse_dict['parfums_existants_recommandes'] = []
+        reponse_dict['accessoires'] = []
+        reponse_dict['diffuseurs'] = []
+        if flacon_minimum is not None and minimum_cout is not None:
+            reponse_dict['message'] = (
+                f"Votre budget de {int(round(budget))} FCFA est trop petit pour une création adaptée. La plus petite contenance disponible est {flacon_minimum.contenance_ml} ml, avec un coût minimum d'environ {int(round(minimum_cout))} FCFA."
+                if re.search(r'[éèêàùç]', prompt_utilisateur.lower())
+                else f"Your budget of {int(round(budget))} FCFA is too small for a suitable creation. The smallest available size is {flacon_minimum.contenance_ml} ml, with a minimum estimated cost of {int(round(minimum_cout))} FCFA."
+            )
+        else:
+            reponse_dict['message'] = (
+                f"Votre budget de {int(round(budget))} FCFA ne permet pas une création disponible actuellement."
+                if re.search(r'[éèêàùç]', prompt_utilisateur.lower())
+                else f"Your budget of {int(round(budget))} FCFA does not allow an available creation at the moment."
+            )
+        reponse_dict['quantite_demandee_ml'] = 0
+        return reponse_dict
+
+    ids_parfums = reponse_dict.get('parfums_existants_recommandes', []) or []
+    ids_parfums_valides = list(
+        Parfum.objects.filter(id__in=ids_parfums, actif=True, stock_quantite__gt=0, prix_unitaire__lte=budget)
+        .values_list('id', flat=True)[:3]
+    )
+    reponse_dict['parfums_existants_recommandes'] = ids_parfums_valides
+
+    ids_accessoires = reponse_dict.get('accessoires', []) or []
+    reponse_dict['accessoires'] = list(
+        Accessoire.objects.filter(id__in=ids_accessoires, actif=True, stock_quantite__gt=0, prix_unitaire__lte=budget)
+        .values_list('id', flat=True)[:3]
+    )
+
+    ids_diffuseurs = reponse_dict.get('diffuseurs', []) or []
+    reponse_dict['diffuseurs'] = list(
+        DiffuseurParfum.objects.filter(id__in=ids_diffuseurs, actif=True, stock_quantite__gt=0, prix_unitaire__lte=budget)
+        .values_list('id', flat=True)[:3]
+    )
+    return reponse_dict
+
+
 def demander_recommandation_ia(prompt_utilisateur, history=None, client_info=None, resume=None):
     """
     Envoie le prompt à l'IA avec Function Calling (Tools API) et ajuste automatiquement
@@ -1211,7 +1423,9 @@ RÈGLES IMPÉRATIVES :
   - Si le message actuel du client est en français (ex: "bonjour", "je cherche un parfum"), ta réponse DOIT être STRICTEMENT EN FRANÇAIS.
 - Écris sans AUCUNE abréviation. Écris TOUJOURS les mots en entier (« pour », « tout », « toujours », « s'il vous plaît », « beaucoup » / "for", "with", "always", "please", "thank you").
 
-1. RÈGLE FLACON / ESSENCES (SUR-MESURE) :
+1. RÈGLE FLACON / ESSENCES / BUDGET (SUR-MESURE) :
+- Si le client donne un budget maximum, tu DOIS impérativement extraire sa valeur dans `budget_max_fcfa` et ne proposer QUE des produits dont le prix réel est inférieur ou égal à ce budget.
+- Pour une création sur-mesure, calcule le coût réel = prix du flacon + somme des prix des essences × leurs quantités en ml. Si le total dépasse le budget, ne propose pas la création et propose uniquement des parfums existants réellement disponibles et compatibles avec ce budget.
 - Si tu ne proposes pas d'essences dans `essences_pre_faites`, tu NE DOIS PAS non plus proposer de flacon (`flacon_id` DOIT ÊTRE ÉGAL À 0). Un `flacon_id` (> 0) n'est autorisé QUE SI `essences_pre_faites` contient au moins une essence.
 - Si un élément est manquant (flacon ou essence), l'IA DOIT expliquer la raison clairement dans son `message`.
 
@@ -1239,15 +1453,43 @@ Tu DOIS obligatoirement renvoyer ta réponse finale sous la forme d'un objet JSO
     }
 
     primary_provider = os.environ.get('LLM_PROVIDER', getattr(settings, 'LLM_PROVIDER', 'gemini')).lower()
-    
-    # Ordre de basculement automatique des providers en cas d'erreur
-    default_order = ['groq', 'gemini', 'huggingface', 'ollama']
-    providers_chain = [primary_provider] if primary_provider in providers_map else ['gemini']
+    if primary_provider == 'hf':
+        primary_provider = 'huggingface'
+
+    # Ne pas appeler un provider dont les identifiants sont absents.
+    provider_configured = {
+        'groq': bool(os.environ.get('GROQ_API_KEY') or getattr(settings, 'GROQ_API_KEY', None)),
+        'gemini': bool(os.environ.get('GEMINI_API_KEY') or getattr(settings, 'GEMINI_API_KEY', None)),
+        'huggingface': bool(
+            os.environ.get('HUGGINGFACE_API_KEY')
+            or os.environ.get('HF_API_KEY')
+            or getattr(settings, 'HUGGINGFACE_API_KEY', None)
+        ),
+        'ollama': bool(os.environ.get('OLLAMA_URL') or getattr(settings, 'OLLAMA_URL', None)),
+    }
+
+    configured_fallbacks = os.environ.get('LLM_FALLBACKS', '')
+    default_order = [
+        fallback.strip().lower()
+        for fallback in configured_fallbacks.split(',')
+        if fallback.strip()
+    ]
+    if 'hf' in default_order:
+        default_order = ['huggingface' if prov == 'hf' else prov for prov in default_order]
+    if not default_order:
+        default_order = ['groq', 'gemini', 'huggingface', 'ollama']
+
+    providers_chain = []
+    if primary_provider in providers_map:
+        providers_chain.append(primary_provider)
+    elif 'hf' in providers_map:
+        providers_chain.append('huggingface')
+
     for prov in default_order:
-        if prov not in providers_chain and (prov == 'huggingface' and 'hf' in providers_chain):
-            continue
-        if prov not in providers_chain:
+        if prov not in providers_chain and provider_configured.get(prov, False):
             providers_chain.append(prov)
+
+    providers_chain = [prov for prov in providers_chain if provider_configured.get(prov, False)]
 
     reponse_texte = None
     dernieres_erreurs = []
@@ -1266,6 +1508,8 @@ Tu DOIS obligatoirement renvoyer ta réponse finale sous la forme d'un objet JSO
         except Exception as e:
             err_msg = str(e)
             print(f"[IA-RECOMMANDATION] ERREUR sur provider '{current_provider}': {err_msg}. Switch automatique vers le provider suivant...", flush=True)
+            if any(code in err_msg.lower() for code in ('429', 'quota', '503', '502', 'timeout')):
+                print(f"[IA-RECOMMANDATION] Provider '{current_provider}' temporairement indisponible ou limité.", flush=True)
             logger.warning(f"Échec provider IA {current_provider}: {err_msg}")
             dernieres_erreurs.append(f"{current_provider}: {err_msg}")
 
@@ -1342,7 +1586,10 @@ Tu DOIS obligatoirement renvoyer ta réponse finale sous la forme d'un objet JSO
             parsed['diffuseurs'] = raw_diff[:rem]
         print(f"[IA-RECOMMANDATION] Post-traitement Python des limites et réinitialisation flacon_id appliqué avec succès.", flush=True)
 
-    # 2. Validation du schéma JSON
+    # 2. Vérification déterministe du budget réel
+    parsed = verifier_budget_reponse(parsed, prompt_utilisateur)
+
+    # 3. Validation du schéma JSON
     valid, validation_error = validate_ia_response_schema(parsed)
     if not valid:
         print(f"[IA-RECOMMANDATION] ERREUR: Le JSON ne respecte pas le schema de sortie: {validation_error}", flush=True)

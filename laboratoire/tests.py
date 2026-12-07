@@ -6,7 +6,7 @@ from rest_framework.test import APITestCase
 from laboratoire.models import ParfumPersonnalise, ParfumPersonnaliseLigne
 from laboratoire.serializers import ParfumPersonnaliseSerializer
 from laboratoire.utils_ia import ajuster_composition_45_percent, normaliser_reponse_composition
-from catalogue.models import Essence, Flacon, LotEssence
+from catalogue.models import Essence, Flacon, LotEssence, Parfum
 from utilisateur.models import Client
 
 
@@ -264,6 +264,47 @@ class IACompositionRulesTests(TestCase):
         self.assertEqual(normalized['parfums_existants_recommandes'], [1, 2])
         self.assertEqual(normalized['accessoires'], [10, 20])
         self.assertEqual(normalized['diffuseurs'], [30])
+
+    def test_verifier_budget_reponse_proposes_smaller_creation(self):
+        from laboratoire.utils_ia import verifier_budget_reponse
+
+        flacon_50 = Flacon.objects.create(
+            nom='Flacon budget 50',
+            reference_sku='FL-BUDGET-50',
+            contenance_ml=50,
+            prix_unitaire=Decimal('4000.00'),
+            stock_quantite=10,
+            actif=True,
+        )
+        flacon_10 = Flacon.objects.create(
+            nom='Flacon budget 10',
+            reference_sku='FL-BUDGET-10',
+            contenance_ml=10,
+            prix_unitaire=Decimal('1000.00'),
+            stock_quantite=10,
+            actif=True,
+        )
+
+        response = {
+            'message': 'Je propose cette création.',
+            'quantite_demandee_ml': 50,
+            'budget_max_fcfa': 5000,
+            'flacon_id': flacon_50.id,
+            'essences_pre_faites': [
+                {'id': 1, 'quantite_ml': 22.5},
+            ],
+            'ingredients_sur_mesure': [],
+            'parfums_existants_recommandes': [],
+            'accessoires': [],
+            'diffuseurs': [],
+        }
+
+        result = verifier_budget_reponse(response, 'Je veux un parfum de 50 ml avec 5000 FCFA')
+
+        self.assertEqual(result['flacon_id'], flacon_10.id)
+        self.assertEqual(result['quantite_demandee_ml'], 10)
+        self.assertEqual(len(result['essences_pre_faites']), 1)
+        self.assertIn('10 ml', result['message'])
 
     def test_ajuster_composition_45_percent_uses_exact_target_with_essences_only(self):
         flacon = Flacon.objects.create(

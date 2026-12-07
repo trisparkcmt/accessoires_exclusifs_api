@@ -155,7 +155,15 @@ class IARecommendationThrottle(ConfigurableRateThrottle):
         return super().allow_request(request, view)
 
     def get_cache_key(self, request, view):
-        ident = request.user.pk if request.user and request.user.is_authenticated else self.get_ident(request)
+        if request.user and request.user.is_authenticated:
+            ident = f"user-{request.user.pk}"
+        else:
+            if hasattr(request, 'session'):
+                if not request.session.session_key:
+                    request.session.create()
+                ident = f"session-{request.session.session_key}"
+            else:
+                ident = f"ip-{self.get_ident(request)}"
         return self.cache_format % {
             'scope': self.scope,
             'ident': ident,
