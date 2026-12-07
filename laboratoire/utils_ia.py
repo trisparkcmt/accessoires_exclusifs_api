@@ -1188,7 +1188,8 @@ Analyse la demande du client et utilise les OUTILS (Function Calling) mis à ta 
 CONSIGNES STRICTES DE SELECTION ET LIMITATION DES PRODUITS (TRES IMPORTANT) :
 
 1. SI LE CLIENT DEMANDE UNE CATÉGORIE PRÉCISE :
-- Si le client demande spécifiquement des PARFUMS EXISTANTS (prêts à l'emploi) : Propose UNIQUEMENT des parfums dans `parfums_existants_recommandes` (MAXIMUM 3 PARFUMS). Ne propose AUCUN accessoire, AUCUN diffuseur et AUCUNE création sur-mesure (garde `flacon_id = 0`, `essences_pre_faites = []`, `accessoires = []`, `diffuseurs = []`).
+- Si le client demande un PARFUM, même sans dire « personnalisé » ou « sur-mesure » : propose PRIORITAIREMENT UNE SEULE création sur-mesure. Cherche les essences adaptées dans le catalogue, puis renvoie un `flacon_id` avec des `essences_pre_faites`. Ne propose AUCUN parfum existant ni accessoire/diffuseur dans cette réponse.
+- Si le client demande spécifiquement des PARFUMS EXISTANTS / PRÊTS À L'EMPLOI : respecte uniquement cette demande exceptionnelle et propose UNIQUEMENT des parfums dans `parfums_existants_recommandes` (MAXIMUM 3). Ne propose aucune création sur-mesure, aucun accessoire ni diffuseur.
 - Si le client demande spécifiquement des ACCESSOIRES ou DIFFUSEURS : Propose UNIQUEMENT des produits dans `accessoires` ou `diffuseurs` (MAXIMUM 3 PRODUITS AU TOTAL). Ne propose AUCUN parfum et AUCUNE création sur-mesure (garde `parfums_existants_recommandes = []`, `flacon_id = 0`, `essences_pre_faites = []`).
 - Si le client demande un PARFUM PERSONNALISÉ / CRÉATION SUR-MESURE :
   - **Souplesse sur les flacons** : Même si les flacons en base de données ne correspondent pas exactement à la contenance ou aux préférences idéales du client, **propose tout de même le flacon disponible le plus proche** et explique avec bienveillance ton choix dans le message.
@@ -1196,7 +1197,8 @@ CONSIGNES STRICTES DE SELECTION ET LIMITATION DES PRODUITS (TRES IMPORTANT) :
   - Si la création est réalisable : Propose UNE SEULE (1 SEULE) création sur-mesure avec `flacon_id` et ses essences dans `essences_pre_faites`. Ne propose AUCUN parfum existant prêt à l'emploi, AUCUN accessoire et AUCUN diffuseur (garde `parfums_existants_recommandes = []`, `accessoires = []`, `diffuseurs = []`).
 
 2. SI LA DEMANDE EST VAGUE, DÉCOUVERTE OU SANS CATÉGORIE SPÉCIFIQUE (ex: "propose-moi quelque chose", "idées cadeaux", "surprise-moi") :
-- Ne propose PAS les 3 catégories en même temps. Choisis UNIQUEMENT 1 SEUL PRODUIT parmi l'une des catégories (soit 1 seul parfum, soit 1 seul accessoire, soit 1 seule création sur-mesure). NE SURCHARGE JAMAIS le client.
+- Si la demande évoque un cadeau ou un produit olfactif sans précision : choisis plutôt UNE SEULE création de parfum sur-mesure.
+- Si aucune intention olfactive n'est exprimée : ne propose pas les 3 catégories en même temps et choisis UNIQUEMENT 1 seul accessoire ou produit pertinent. NE SURCHARGE JAMAIS le client.
 
 3. SIMPLE SALUTATION OU POLITESSE ("bonjour", "hello", "hi") :
 - Réponds uniquement avec un message chaleureux dans la langue du client SANS appeler d'outils et laisse TOUTES les listes vides (`flacon_id = 0`, `parfums_existants_recommandes = []`, `accessoires = []`, `diffuseurs = []`, `essences_pre_faites = []`).
@@ -1280,6 +1282,8 @@ Tu DOIS obligatoirement renvoyer ta réponse finale sous la forme d'un objet JSO
     if parsed is None and provider == 'ollama':
         print(f"[IA-RECOMMANDATION] Tentative de reparation JSON avec Ollama...", flush=True)
         try:
+            ollama_url = os.environ.get('OLLAMA_URL', getattr(settings, 'OLLAMA_URL', 'http://127.0.0.1:11434')).rstrip('/')
+            model_name = os.environ.get('OLLAMA_MODEL', getattr(settings, 'OLLAMA_MODEL', 'qwen2.5:3b'))
             repair_messages = [
                 {'role': 'system', 'content': 'Tu es un convertisseur JSON strict. Convertis le texte fourni en un objet JSON respectant le format exact sans aucun texte explicatif. CONSERVE STRICTEMENT LA LANGUE D\'ORIGINE DU TEXTE (Français, Anglais, etc.) dans le champ "message".'},
                 {'role': 'user', 'content': f"Convertis ce texte en un objet JSON strict respectant exactement cette structure :\n{{\"message\": \"...\", \"quantite_demandee_ml\": 0, \"budget_max_fcfa\": 0, \"flacon_id\": 0, \"essences_pre_faites\": [], \"ingredients_sur_mesure\": [], \"parfums_existants_recommandes\": [], \"accessoires\": [], \"diffuseurs\": []}}\n\nTexte :\n{reponse_texte}"}

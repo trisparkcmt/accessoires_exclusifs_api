@@ -306,20 +306,20 @@ class IALanguageDetectionTests(TestCase):
         # Mock de la réponse Gemini
         mock_response = mock_genai.return_value.models.generate_content.return_value
         mock_response.text = json.dumps({
-            "message": "Hello! I recommend our sweet vanilla fragrance.",
-            "quantite_demandee_ml": 0,
+            "message": "Hello! I recommend a custom vanilla fragrance.",
+            "quantite_demandee_ml": 50,
             "budget_max_fcfa": 0,
-            "flacon_id": 0,
-            "essences_pre_faites": [],
+            "flacon_id": 1,
+            "essences_pre_faites": [{"id": 1, "quantite_ml": 20}, {"id": 2, "quantite_ml": 15}],
             "ingredients_sur_mesure": [],
-            "parfums_existants_recommandes": [1],
+            "parfums_existants_recommandes": [],
             "accessoires": [],
             "diffuseurs": []
         })
 
         result = demander_recommandation_ia("I want a sweet vanilla perfume", history=[])
         self.assertNotIn("error", result)
-        self.assertEqual(result["message"], "Hello! I recommend our sweet vanilla fragrance.")
+        self.assertEqual(result["message"], "Hello! I recommend a custom vanilla fragrance.")
 
         # Vérifier que l'appel Gemini inclut les règles de détection de langue
         args, kwargs = mock_genai.return_value.models.generate_content.call_args
@@ -327,3 +327,4 @@ class IALanguageDetectionTests(TestCase):
         self.assertIn("DÉTECTION DE LA LANGUE ET RÉPONSE", contents_sent)
         self.assertIn("ANGLAIS", contents_sent)
         self.assertIn("FRANÇAIS", contents_sent)
+        self.assertIn("propose PRIORITAIREMENT UNE SEULE création sur-mesure", contents_sent)
