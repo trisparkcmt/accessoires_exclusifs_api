@@ -1,5 +1,6 @@
 from decimal import Decimal
 
+from django.utils import timezone
 from rest_framework import viewsets, status
 from rest_framework.decorators import action, api_view, permission_classes, throttle_classes
 from rest_framework.permissions import IsAuthenticated, AllowAny
@@ -166,6 +167,8 @@ def ia_recommandation(request):
 
     conversation = get_ia_conversation(request)
     user_msg = IAConversationMessage.objects.create(conversation=conversation, role='user', content=prompt)
+    conversation.updated_at = timezone.now()
+    conversation.save(update_fields=['updated_at'])
 
     # --- Récupération du résumé et des infos client ---
     if getattr(request.user, 'is_authenticated', False):
@@ -197,7 +200,7 @@ def ia_recommandation(request):
     history_qs = (
         conversation.messages
         .exclude(id=user_msg.id)
-        .order_by('-created_at')[:10]
+        .order_by('-created_at', '-id')[:10]
         .values('role', 'content', 'metadata')
     )
     history = list(reversed(list(history_qs)))
@@ -234,7 +237,7 @@ def ia_recommandation(request):
         try:
             from django.db import connection as _conn
             messages_pour_resume = list(
-                conversation.messages.order_by('-created_at')[:10].values('role', 'content')
+                conversation.messages.order_by('-created_at', '-id')[:10].values('role', 'content')
             )
             messages_pour_resume.reverse()
             nouveau_resume = generer_resume_conversation(messages_pour_resume, resume_existant=resume_existant)

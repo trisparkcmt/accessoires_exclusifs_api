@@ -149,6 +149,10 @@ class IARecommendationThrottle(ConfigurableRateThrottle):
     scope = 'ia_anon'
 
     def allow_request(self, request, view):
+        user = getattr(request, 'user', None)
+        if user and user.is_authenticated and (user.is_staff or user.is_superuser):
+            return True
+
         self.scope = 'ia_user' if request.user and request.user.is_authenticated else 'ia_anon'
         self.rate = self.get_rate()
         self.num_requests, self.duration = self.parse_rate(self.rate)

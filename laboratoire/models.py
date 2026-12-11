@@ -281,9 +281,8 @@ class IAConversationMessage(models.Model):
 
 class IAConversationSummary(models.Model):
     """
-    Résumé auto-généré par l'IA après chaque échange.
-    Remplace l'envoi du full historique dans le system prompt, ce qui
-    raccourcit les tokens et accélère les réponses.
+    Résumé auto-généré après chaque échange pour préserver le contexte ancien.
+    Les messages récents sont transmis séparément pour conserver le fil immédiat.
     """
     conversation = models.OneToOneField(
         IAConversation,

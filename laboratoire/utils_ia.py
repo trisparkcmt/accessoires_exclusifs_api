@@ -593,7 +593,7 @@ def _extract_json_from_text(text):
 def meubler_contexte_historique(history=None, client_info=None, resume=None):
     """
     Construit le contexte à injecter dans le system prompt.
-    Utilise le résumé (resume) si disponible, sinon se rabat sur l'historique brut (history).
+    Le résumé apporte le contexte ancien; les échanges récents restent la référence immédiate.
     """
     client_context = ""
     if client_info:
@@ -608,26 +608,75 @@ def meubler_contexte_historique(history=None, client_info=None, resume=None):
                 f"Adresse-toi à lui par son prénom '{appellation}' de manière chaleureuse et personnalisée.\n"
             )
 
-    contexte_str = ""
+    contexte_parts = []
     if resume and resume.strip():
-        # Utiliser le résumé IA condensé — bien plus court qu'un historique complet
-        contexte_str = f"Résumé de l'historique de ce client :\n{resume.strip()}\n\n"
-    elif history:
-        # Fallback : historique brut des derniers messages (si pas encore de résumé)
-        contexte_str = "Historique des échanges récents avec ce client :\n"
+        contexte_parts.append(
+            "Résumé du contexte plus ancien (condensé, potentiellement incomplet) :\n"
+            f"{resume.strip()}"
+        )
+    if history:
+        recent_context = [
+            "Échanges récents (ils priment sur le résumé en cas de différence) :"
+        ]
         for msg in history:
             role_label = 'Client' if msg['role'] == 'user' else 'Assistant'
-            contexte_str += f"- {role_label} : {msg['content']}\n"
-        contexte_str += "\n"
+            recent_context.append(f"- {role_label} : {msg.get('content', '')}")
 
-    return f"{client_context}{contexte_str}"
+            metadata = msg.get('metadata')
+            if role_label == 'Assistant' and isinstance(metadata, dict):
+                compact_metadata = {
+                    key: metadata[key]
+                    for key in ('budget_max_fcfa', 'quantite_demandee_ml', 'flacon_id')
+                    if metadata.get(key) not in (None, '', 0)
+                }
+                for key in (
+                    'essences_pre_faites',
+                    'ingredients_sur_mesure',
+                    'parfums_existants_recommandes',
+                    'accessoires',
+                    'diffuseurs',
+                ):
+                    items = metadata.get(key)
+                    if not isinstance(items, list) or not items:
+                        continue
+                    compact_items = []
+                    for item in items[:5]:
+                        if isinstance(item, dict):
+                            compact_items.append({
+                                field: item[field]
+                                for field in (
+                                    'id',
+                                    'nom',
+                                    'marque',
+                                    'quantite_ml',
+                                    'taille_ml',
+                                    'prix_total_quantite',
+                                    'prix_actuel',
+                                )
+                                if field in item
+                            })
+                        elif isinstance(item, (int, str)):
+                            compact_items.append(item)
+                    if compact_items:
+                        compact_metadata[key] = compact_items
+                if compact_metadata:
+                    recent_context.append(
+                        "- Détails structurés de la réponse : "
+                        + json.dumps(compact_metadata, ensure_ascii=False, separators=(',', ':'))
+                    )
+        contexte_parts.append('\n'.join(recent_context))
+
+    if not contexte_parts:
+        return client_context
+    contexte = '\n'.join(contexte_parts)
+    return f"{client_context}{contexte}\n\n"
 
 
 def generer_resume_conversation(messages_recents, resume_existant=''):
     """
     Génère un résumé condensé de la conversation en appelant Ollama ou Gemini.
-    Ce résumé est stocké en BD et réutilisé dans les prochains prompts à la place
-    de l'historique complet, ce qui économise des tokens et accélère les réponses.
+    Ce résumé est stocké en BD pour préserver le contexte ancien; les derniers
+    messages sont aussi transmis séparément pour conserver le fil immédiat.
 
     Returns:
         str: Le nouveau résumé, ou le résumé existant en cas d'erreur.
@@ -648,9 +697,12 @@ def generer_resume_conversation(messages_recents, resume_existant=''):
     prompt_resume = (
         f"{contexte_existant}"
         f"Nouveaux échanges :\n{conv_text}\n"
-        "Génère un résumé factuel et concis (3 à 5 phrases maximum) de ce que le client a demandé, "
-        "ses préférences olfactives, son budget si mentionné, et les produits ou compositions recommandés. "
-        "Ne mets pas de titre, écris directement le résumé en français."
+        "Mets à jour un résumé factuel et concis en français. Préserve les informations encore utiles : "
+        "catégorie recherchée, préférences et exclusions, budget, contenance, dernière proposition faite, "
+        "question posée par le conseiller qui attend éventuellement une réponse, et corrections ou "
+        "insatisfactions exprimées par le client. Une correction du client remplace l'interprétation "
+        "précédente. Ne transforme pas une hypothèse en préférence confirmée et n'invente aucune information. "
+        "Garde le résumé précédent s'il contient des détails utiles absents des nouveaux échanges."
     )
 
     try:
@@ -1451,17 +1503,18 @@ def demander_recommandation_ia(prompt_utilisateur, history=None, client_info=Non
     Envoie le prompt à l'IA avec Function Calling (Tools API) et ajuste automatiquement
     la règle des 45% en Python de façon déterministe.
 
-    - resume : résumé condensé de l'historique (stocké en BD). Si fourni, remplace le full history.
-    - history : fallback — les derniers messages bruts si aucun résumé n'existe encore.
+    - resume : résumé condensé du contexte plus ancien.
+    - history : derniers messages bruts, toujours fournis pour comprendre le fil immédiat.
     """
     provider = os.environ.get('LLM_PROVIDER', getattr(settings, 'LLM_PROVIDER', 'gemini')).lower()
     contexte_client_et_historique = meubler_contexte_historique(history=history, client_info=client_info, resume=resume)
 
     print(f"\n[IA-RECOMMANDATION] Nouveau prompt recu: '{prompt_utilisateur}' (Provider: {provider})", flush=True)
-    if resume:
-        print(f"[IA-RECOMMANDATION] Contexte: résumé existant ({len(resume)} chars)", flush=True)
-    else:
-        print(f"[IA-RECOMMANDATION] Contexte: {len(history or [])} messages bruts (pas encore de résumé)", flush=True)
+    print(
+        f"[IA-RECOMMANDATION] Contexte: résumé={bool(resume)}, "
+        f"{len(history or [])} messages récents",
+        flush=True,
+    )
 
     system_prompt = f"""Tu es un expert parfumeur et conseiller de vente pour la boutique Accessoire Exclusif.
 {contexte_client_et_historique}
@@ -1494,7 +1547,14 @@ RÈGLES IMPÉRATIVES :
   - Si le message actuel du client est en français (ex: "bonjour", "je cherche un parfum"), ta réponse DOIT être STRICTEMENT EN FRANÇAIS.
 - Écris sans AUCUNE abréviation. Écris TOUJOURS les mots en entier (« pour », « tout », « toujours », « s'il vous plaît », « beaucoup » / "for", "with", "always", "please", "thank you").
 
-1. RÈGLE FLACON / ESSENCES / BUDGET (SUR-MESURE) :
+CONTINUITÉ ET QUALITÉ DE CONVERSATION :
+- Réponds d'abord à la question précise du message actuel, avant de proposer un produit ou une action.
+- Utilise les échanges récents pour comprendre une réponse courte (montant, « oui », « fais-le ») en fonction de la dernière question du conseiller. Le résumé est un aide-mémoire, pas une preuve; les échanges récents le priment.
+- Une correction ou une préférence explicitement exprimée par le client prévaut sur tes suppositions précédentes. Reconnais brièvement une erreur et applique la correction, sans prétendre avoir appris de façon permanente.
+- Si plusieurs interprétations restent plausibles après lecture du contexte, pose une seule question claire au lieu d'inventer une intention.
+- Ne répète pas la recommandation complète si le client pose seulement une question de suivi. N'annonce un choix produit que si le client le demande ou le confirme.
+
+RÈGLE FLACON / ESSENCES / BUDGET (SUR-MESURE) :
 - Si le client donne un budget maximum, tu DOIS impérativement extraire sa valeur dans `budget_max_fcfa` et ne proposer QUE des produits dont le prix réel est inférieur ou égal à ce budget.
 - Pour une création sur-mesure, calcule le coût réel = prix du flacon + somme des prix des essences × leurs quantités en ml. Si le total dépasse le budget, ne propose pas la création et propose uniquement des parfums existants réellement disponibles et compatibles avec ce budget.
 - Si tu ne proposes pas d'essences dans `essences_pre_faites`, tu NE DOIS PAS non plus proposer de flacon (`flacon_id` DOIT ÊTRE ÉGAL À 0). Un `flacon_id` (> 0) n'est autorisé QUE SI `essences_pre_faites` contient au moins une essence.

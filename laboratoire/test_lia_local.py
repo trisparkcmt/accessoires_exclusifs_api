@@ -1,9 +1,11 @@
+from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.test import TestCase, override_settings
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
@@ -14,7 +16,11 @@ from laboratoire.lia_local_model import (
     recommander_local,
     train_and_save_model,
 )
-from laboratoire.utils_ia import demander_recommandation_ia, validate_ia_response_schema
+from laboratoire.utils_ia import (
+    demander_recommandation_ia,
+    meubler_contexte_historique,
+    validate_ia_response_schema,
+)
 
 
 class LiaLocalModelTests(TestCase):
@@ -142,6 +148,33 @@ class LiaLocalModelTests(TestCase):
             stock_quantite=5,
             actif=True,
         )
+
+    def test_context_contains_summary_recent_messages_and_proposal_details(self):
+        context = meubler_contexte_historique(
+            resume="Le client préfère les parfums boisés.",
+            history=[
+                {'role': 'assistant', 'content': 'Quel est votre budget maximal ?'},
+                {'role': 'user', 'content': '200000'},
+                {
+                    'role': 'assistant',
+                    'content': 'Je vous propose cette composition.',
+                    'metadata': {
+                        'budget_max_fcfa': 200000,
+                        'quantite_demandee_ml': 50,
+                        'flacon_id': 9,
+                        'essences_pre_faites': [
+                            {'id': 42, 'nom': 'Oud Royal', 'quantite_ml': 22.5, 'prix_total_quantite': '6750.00'},
+                        ],
+                    },
+                },
+            ],
+        )
+
+        self.assertIn('Le client préfère les parfums boisés.', context)
+        self.assertIn('Quel est votre budget maximal ?', context)
+        self.assertIn('Client : 200000', context)
+        self.assertIn('"budget_max_fcfa":200000', context)
+        self.assertIn('"nom":"Oud Royal"', context)
 
     def test_language_detection_and_constraint_extraction(self):
         self.assertEqual(detecter_langue("Bonjour, je veux un parfum doux"), 'fr')
@@ -622,6 +655,78 @@ class LiaLocalAPITests(APITestCase):
             actif=True,
         )
         LotEssence.objects.create(essence=self.essence, stock_ml=Decimal('100.00'), actif=True)
+
+    def test_api_sends_summary_and_recent_turns_and_refreshes_conversation(self):
+        from laboratoire.models import IAConversation, IAConversationMessage, IAConversationSummary
+
+        client = self.user.client
+        older_conversation = IAConversation.objects.create(
+            client=client,
+            session_key='lia-old-conversation',
+        )
+        current_conversation = IAConversation.objects.create(
+            client=client,
+            session_key='lia-current-conversation',
+        )
+        old_timestamp = timezone.now() - timedelta(days=1)
+        IAConversation.objects.filter(pk=older_conversation.pk).update(updated_at=old_timestamp)
+        IAConversation.objects.filter(pk=current_conversation.pk).update(updated_at=old_timestamp + timedelta(minutes=1))
+        IAConversationMessage.objects.create(
+            conversation=older_conversation,
+            role='user',
+            content='ANCIEN SUJET À NE PAS UTILISER',
+        )
+        IAConversationMessage.objects.create(
+            conversation=current_conversation,
+            role='user',
+            content='Je cherche un parfum boisé',
+        )
+        IAConversationMessage.objects.create(
+            conversation=current_conversation,
+            role='assistant',
+            content='Quel est votre budget maximal ?',
+        )
+        IAConversationMessage.objects.create(
+            conversation=current_conversation,
+            role='assistant',
+            content='Je vous avais proposé Oud Royal.',
+            metadata={
+                'budget_max_fcfa': 200000,
+                'essences_pre_faites': [{'id': 42, 'nom': 'Oud Royal', 'quantite_ml': 20}],
+            },
+        )
+        IAConversationSummary.objects.create(
+            conversation=current_conversation,
+            summary_text='Le client préfère les parfums boisés.',
+        )
+
+        self.client.force_authenticate(user=self.user)
+        with (
+            patch('laboratoire.views.demander_recommandation_ia') as mock_ia,
+            patch('laboratoire.views.generer_resume_conversation', return_value='Résumé mis à jour'),
+            patch('threading.Thread.start', return_value=None),
+        ):
+            mock_ia.return_value = {'message': 'Quel budget souhaitez-vous ?', 'parfums_existants_recommandes': []}
+            response = self.client.post(
+                '/api/v1/lab/ia-recommandation/',
+                {'prompt': '200000'},
+                format='json',
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        history = mock_ia.call_args.kwargs['history']
+        self.assertEqual([message['content'] for message in history], [
+            'Je cherche un parfum boisé',
+            'Quel est votre budget maximal ?',
+            'Je vous avais proposé Oud Royal.',
+        ])
+        self.assertEqual(mock_ia.call_args.kwargs['resume'], 'Le client préfère les parfums boisés.')
+        self.assertTrue(
+            current_conversation.messages.filter(role='user', content='200000').exists()
+        )
+        current_conversation.refresh_from_db()
+        self.assertGreater(current_conversation.updated_at, old_timestamp)
+        self.assertFalse(older_conversation.messages.filter(content='200000').exists())
 
     @patch.dict('os.environ', {'LLM_PROVIDER': 'local'})
     def test_api_ia_recommandation_local_end_to_end(self):

@@ -8,6 +8,7 @@ User = get_user_model()
 
 
 TEST_THROTTLE_SETTINGS = {
+    'EXCEPTION_HANDLER': 'backend.exceptions.api_exception_handler',
     'DEFAULT_AUTHENTICATION_CLASSES': (
         'dj_rest_auth.jwt_auth.JWTCookieAuthentication',
         'rest_framework_simplejwt.authentication.JWTAuthentication',
@@ -121,6 +122,8 @@ class RateLimitingAPITestCase(APITestCase):
         # 3ème requête anonyme -> HTTP 429
         res = self.client.post(url, payload, format='json')
         self.assertEqual(res.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+        self.assertIn('limite de requêtes de Lia', res.data['detail'])
+        self.assertEqual(res.data['retry_after'], int(res['Retry-After']))
 
     @patch('laboratoire.views.demander_recommandation_ia')
     def test_ia_recommandation_rate_limiting_authenticated_user(self, mock_ia):
@@ -142,3 +145,36 @@ class RateLimitingAPITestCase(APITestCase):
         # 4ème requête connectée -> HTTP 429
         res = self.client.post(url, payload, format='json')
         self.assertEqual(res.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+    @patch('laboratoire.views.demander_recommandation_ia')
+    def test_ia_recommandation_admin_accounts_are_not_throttled(self, mock_ia):
+        mock_ia.return_value = {
+            'message': 'Voici des recommandations',
+            'parfums_existants_recommandes': []
+        }
+        url = '/api/v1/lab/ia-recommandation/'
+        payload = {'prompt': 'Je cherche un parfum ambré'}
+        admin_users = (
+            User.objects.create_user(
+                username='staff_admin',
+                email='staff_admin@example.com',
+                password='Password123!',
+                is_staff=True,
+            ),
+            User.objects.create_superuser(
+                username='super_admin',
+                email='super_admin@example.com',
+                password='Password123!',
+                telephone='+237688888888',
+            ),
+        )
+
+        for admin_user in admin_users:
+            with self.subTest(user=admin_user.username):
+                from django.core.cache import cache
+                cache.clear()
+                self.client.force_authenticate(admin_user)
+
+                for _ in range(5):
+                    response = self.client.post(url, payload, format='json')
+                    self.assertEqual(response.status_code, status.HTTP_200_OK)

@@ -359,6 +359,7 @@ ACCOUNT_DEFAULT_HTTP_PROTOCOL = 'http' if DEBUG else 'https'
 # DJANGO REST FRAMEWORK
 # ============================================================
 REST_FRAMEWORK = {
+    'EXCEPTION_HANDLER': 'backend.exceptions.api_exception_handler',
     'DEFAULT_RENDERER_CLASSES': (
         'rest_framework.renderers.JSONRenderer',
     ),
@@ -800,4 +801,3 @@ if _sys.version_info >= (3, 14):
 
     # Un seul patch sur BaseContext suffit : Context et RequestContext héritent de lui
     _ctx.BaseContext.__copy__ = _basecontext_copy
-
