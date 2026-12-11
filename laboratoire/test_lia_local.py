@@ -1,0 +1,383 @@
+from decimal import Decimal
+from unittest.mock import patch
+
+from django.contrib.auth import get_user_model
+from django.core.management import call_command
+from django.test import TestCase, override_settings
+from rest_framework import status
+from rest_framework.test import APITestCase
+
+from catalogue.models import Accessoire, DiffuseurParfum, Essence, Flacon, LotEssence, Parfum, TypeAccessoire
+from laboratoire.lia_local_model import (
+    detecter_langue,
+    extraire_contraintes,
+    recommander_local,
+    train_and_save_model,
+)
+from laboratoire.utils_ia import demander_recommandation_ia, validate_ia_response_schema
+
+
+class LiaLocalModelTests(TestCase):
+    def setUp(self):
+        self.flacon_30 = Flacon.objects.create(
+            nom='Flacon Élégance 30ml',
+            reference_sku='FL-LOCAL-30',
+            contenance_ml=30,
+            prix_unitaire=Decimal('2500.00'),
+            stock_quantite=10,
+            actif=True,
+        )
+        self.flacon_50 = Flacon.objects.create(
+            nom='Flacon Prestige 50ml',
+            reference_sku='FL-LOCAL-50',
+            contenance_ml=50,
+            prix_unitaire=Decimal('4000.00'),
+            stock_quantite=10,
+            actif=True,
+        )
+        self.flacon_100 = Flacon.objects.create(
+            nom='Flacon Royal 100ml',
+            reference_sku='FL-LOCAL-100',
+            contenance_ml=100,
+            prix_unitaire=Decimal('7500.00'),
+            stock_quantite=10,
+            actif=True,
+        )
+
+        self.essence_vanille = Essence.objects.create(
+            nom='Vanille Bourbon Douce',
+            marque='Grasse Lab',
+            code_reference='ESS-VAN-LOC',
+            categorie='premium',
+            genre_cible='femme',
+            intensite='moyenne',
+            notes_tete='Bergamote',
+            notes_coeur='Fleur blanche, Caramel',
+            notes_fond='Vanille Bourbon, Fève tonka, Musc blanc',
+            description_ia='Essence douce sucrée gourmande à la vanille pour femme',
+            prix_par_ml=Decimal('200.00'),
+            actif=True,
+        )
+        LotEssence.objects.create(essence=self.essence_vanille, stock_ml=Decimal('150.00'), actif=True)
+
+        self.essence_oud = Essence.objects.create(
+            nom='Oud Royal Boisé',
+            marque='Grasse Lab',
+            code_reference='ESS-OUD-LOC',
+            categorie='super_premium',
+            genre_cible='homme',
+            intensite='forte',
+            notes_tete='Poivre noir, Cardamome',
+            notes_coeur='Cèdre de l Atlas, Cuir',
+            notes_fond='Oud du Cambodge, Santal, Ambre',
+            description_ia='Essence boisée intense masculine longue tenue',
+            prix_par_ml=Decimal('300.00'),
+            actif=True,
+        )
+        LotEssence.objects.create(essence=self.essence_oud, stock_ml=Decimal('150.00'), actif=True)
+
+        self.essence_frais = Essence.objects.create(
+            nom='Agrumes Menthe Frais',
+            marque='Grasse Lab',
+            code_reference='ESS-FRA-LOC',
+            categorie='high',
+            genre_cible='mixte',
+            intensite='légère',
+            notes_tete='Citron, Bergamote, Menthe fraîche',
+            notes_coeur='Thé vert, Néroli',
+            notes_fond='Musc léger, Cèdre',
+            description_ia='Essence fraîche et légère pour le bureau et l été',
+            prix_par_ml=Decimal('150.00'),
+            actif=True,
+        )
+        LotEssence.objects.create(essence=self.essence_frais, stock_ml=Decimal('150.00'), actif=True)
+
+        self.parfum_sauvage = Parfum.objects.create(
+            nom='Élixir Sauvage Intense',
+            marque='Accessoires Exclusifs',
+            inspire_de='Sauvage Dior',
+            reference_sku='PAR-SAUV-LOC',
+            contenance_ml=50,
+            prix_unitaire=Decimal('12000.00'),
+            stock_quantite=8,
+            genre_cible='homme',
+            intensite='forte',
+            notes_tete='Bergamote, Poivre',
+            notes_coeur='Lavande, Poivre rose',
+            notes_fond='Ambroxan, Cèdre',
+            description_ia='Parfum boisé frais inspiré de Sauvage Dior',
+            actif=True,
+        )
+        self.parfum_rose = Parfum.objects.create(
+            nom='Rose Douceur',
+            marque='Accessoires Exclusifs',
+            reference_sku='PAR-ROSE-LOC',
+            contenance_ml=50,
+            prix_unitaire=Decimal('9000.00'),
+            stock_quantite=6,
+            genre_cible='femme',
+            intensite='moyenne',
+            notes_tete='Pêche, Mandarine',
+            notes_coeur='Rose de Mai, Jasmin',
+            notes_fond='Musc blanc, Vanille',
+            description_ia='Parfum floral romantique à la rose',
+            actif=True,
+        )
+
+        self.type_acc = TypeAccessoire.objects.create(nom='Vaporisateurs', actif=True)
+        self.accessoire_vapo = Accessoire.objects.create(
+            type_accessoire=self.type_acc,
+            nom='Vaporisateur de poche Or',
+            reference_sku='ACC-VAPO-LOC',
+            description_courte='Vaporisateur rechargeable pratique pour sac à main',
+            prix_unitaire=Decimal('5000.00'),
+            stock_quantite=12,
+            actif=True,
+        )
+        self.diffuseur_salon = DiffuseurParfum.objects.create(
+            nom='Diffuseur Élégance Salon',
+            reference_sku='DIFF-SALON-LOC',
+            description='Diffuseur d ambiance pour maison et salon',
+            prix_unitaire=Decimal('15000.00'),
+            stock_quantite=5,
+            actif=True,
+        )
+
+    def test_language_detection_and_constraint_extraction(self):
+        self.assertEqual(detecter_langue("Bonjour, je veux un parfum doux"), 'fr')
+        self.assertEqual(detecter_langue("Hello, I want a sweet vanilla perfume"), 'en')
+
+        c = extraire_contraintes("Je veux un parfum boisé fort pour homme 50ml à moins de 15k fcfa sans vanille")
+        self.assertEqual(c['quantite_demandee_ml'], 50)
+        self.assertEqual(c['budget_max_fcfa'], 15000)
+        self.assertEqual(c['genre'], 'homme')
+        self.assertEqual(c['intensite'], 'forte')
+        self.assertTrue(any('vanill' in x for x in c['exclusions']))
+
+        # Révision de budget dans la même phrase + fautes de frappe
+        c_rev = extraire_contraintes(
+            "bonjor javais un budgetr de 50000 mais je ùe sui rendu copte que ca sera top beaucoup ducoup pour un budget de 20000 je veux un parfumperso"
+        )
+        self.assertEqual(c_rev['budget_max_fcfa'], 20000)
+
+        # Budget suivi d'un montant annulé ("au lieu de 50000", "pas 50000")
+        c_neg = extraire_contraintes("Finalement 20000 fcfa au lieu de 50000 fcfa")
+        self.assertEqual(c_neg['budget_max_fcfa'], 20000)
+
+        c_neg2 = extraire_contraintes("50000 fcfa mais finalement 15000 suffit")
+        self.assertEqual(c_neg2['budget_max_fcfa'], 15000)
+
+    def test_budget_revision_in_single_message_end_to_end(self):
+        res = recommander_local(
+            "bonjor javais un budgetr de 50000 mais je ùe sui rendu copte que ca sera top beaucoup ducoup pour un budget de 20000 je veux un parfumperso"
+        )
+        valid, err = validate_ia_response_schema(res)
+        self.assertTrue(valid, msg=err)
+        self.assertEqual(res['budget_max_fcfa'], 20000)
+        self.assertGreater(res['flacon_id'], 0)
+        self.assertTrue(len(res['essences_pre_faites']) >= 1)
+
+    def test_train_and_evaluate_accuracy(self):
+        result = train_and_save_model(evaluate=True)
+        self.assertGreaterEqual(result['training_stats']['num_samples'], 200)
+        self.assertGreaterEqual(result['evaluation']['accuracy'], 0.70)
+
+    def test_salutation_respects_current_language_only(self):
+        history = [
+            {'role': 'user', 'content': 'Bonjour, je cherche un parfum'},
+            {'role': 'assistant', 'content': 'Bonjour ! Que souhaitez-vous ?'},
+        ]
+        res = recommander_local("Hello!", history=history, client_info={'prenom': 'Awa'})
+        valid, err = validate_ia_response_schema(res)
+        self.assertTrue(valid, msg=err)
+        self.assertIn('Hello Awa', res['message'])
+        self.assertIn('Numba AI', res['message'])
+        self.assertEqual(res['flacon_id'], 0)
+        self.assertEqual(res['essences_pre_faites'], [])
+        self.assertEqual(res['parfums_existants_recommandes'], [])
+
+    def test_custom_perfume_matches_notes_and_45_percent_rule(self):
+        res = recommander_local("Je veux un parfum sucré et doux à la vanille en 50ml pour femme")
+        valid, err = validate_ia_response_schema(res)
+        self.assertTrue(valid, msg=err)
+        self.assertEqual(res['flacon_id'], self.flacon_50.id)
+        self.assertTrue(len(res['essences_pre_faites']) >= 1)
+        self.assertEqual(res['essences_pre_faites'][0]['id'], self.essence_vanille.id)
+        total_ml = sum(e['quantite_ml'] for e in res['essences_pre_faites'])
+        self.assertAlmostEqual(total_ml, 22.5, places=2)
+        self.assertEqual(res['parfums_existants_recommandes'], [])
+        self.assertEqual(res['accessoires'], [])
+        self.assertEqual(res['diffuseurs'], [])
+
+    def test_custom_perfume_woody_men_matches_oud(self):
+        res = recommander_local("Fais moi un parfum boisé très intense pour homme 100ml")
+        self.assertEqual(res['flacon_id'], self.flacon_100.id)
+        self.assertEqual(res['essences_pre_faites'][0]['id'], self.essence_oud.id)
+        total_ml = sum(e['quantite_ml'] for e in res['essences_pre_faites'])
+        self.assertAlmostEqual(total_ml, 45.0, places=2)
+
+    def test_explicit_existing_perfume_and_inspire_de(self):
+        res = recommander_local("Je veux un parfum déjà fait inspiré de Sauvage Dior")
+        valid, err = validate_ia_response_schema(res)
+        self.assertTrue(valid, msg=err)
+        self.assertEqual(res['flacon_id'], 0)
+        self.assertEqual(res['essences_pre_faites'], [])
+        self.assertIn(self.parfum_sauvage.id, res['parfums_existants_recommandes'])
+
+    def test_explicit_accessoire_and_diffuseur(self):
+        res_acc = recommander_local("Montre-moi un vaporisateur de poche accessoire")
+        self.assertEqual(res_acc['flacon_id'], 0)
+        self.assertIn(self.accessoire_vapo.id, res_acc['accessoires'])
+        self.assertEqual(res_acc['diffuseurs'], [])
+
+        res_diff = recommander_local("Je cherche un diffuseur pour mon salon")
+        self.assertEqual(res_diff['flacon_id'], 0)
+        self.assertIn(self.diffuseur_salon.id, res_diff['diffuseurs'])
+        self.assertEqual(res_diff['accessoires'], [])
+
+    def test_budget_downsizes_custom_creation(self):
+        # 50ml avec Vanille coûterait 4000 + 22.5*200 = 8500 > 6000
+        # 30ml avec Vanille coûte 2500 + 13.5*200 = 5200 <= 6000
+        res = recommander_local("Je veux un parfum à la vanille 50ml budget max 6000 FCFA")
+        self.assertEqual(res['flacon_id'], self.flacon_30.id)
+        total_ml = sum(e['quantite_ml'] for e in res['essences_pre_faites'])
+        self.assertAlmostEqual(total_ml, 13.5, places=2)
+
+    def test_followup_refinement_preserves_context(self):
+        history = [
+            {'role': 'user', 'content': 'Je veux un parfum boisé pour homme 100ml'},
+            {'role': 'assistant', 'content': 'Je vous ai composé une création 100 ml avec Oud Royal Boisé.'},
+        ]
+        res = recommander_local("En 30ml plutôt", history=history)
+        self.assertEqual(res['flacon_id'], self.flacon_30.id)
+        self.assertEqual(res['essences_pre_faites'][0]['id'], self.essence_oud.id)
+
+    def test_discussion_generale_sans_vente(self):
+        res_fr = recommander_local("Qui es-tu et comment se passe ta journée ?", client_info={'prenom': 'Paul'})
+        valid, err = validate_ia_response_schema(res_fr)
+        self.assertTrue(valid, msg=err)
+        self.assertIn('Numba AI', res_fr['message'])
+        self.assertEqual(res_fr['flacon_id'], 0)
+        self.assertEqual(res_fr['essences_pre_faites'], [])
+        self.assertEqual(res_fr['parfums_existants_recommandes'], [])
+        self.assertEqual(res_fr['accessoires'], [])
+        self.assertEqual(res_fr['diffuseurs'], [])
+
+        res_en = recommander_local("I just want to chat, how is your day going?")
+        self.assertEqual(res_en['flacon_id'], 0)
+        self.assertEqual(res_en['essences_pre_faites'], [])
+        self.assertTrue(any(w in res_en['message'].lower() for w in ('chat', 'talk', 'wonderfully')))
+
+    def test_comparaison_deux_essences_et_deux_parfums(self):
+        res_ess = recommander_local(
+            "Quelle est la différence entre l'essence Vanille Bourbon Douce et l'essence Oud Royal Boisé ?"
+        )
+        valid, err = validate_ia_response_schema(res_ess)
+        self.assertTrue(valid, msg=err)
+        self.assertEqual(res_ess['flacon_id'], 0)
+        self.assertEqual(res_ess['essences_pre_faites'], [])
+        self.assertIn('Vanille Bourbon Douce', res_ess['message'])
+        self.assertIn('Oud Royal Boisé', res_ess['message'])
+        self.assertIn('FCFA/ml', res_ess['message'])
+
+        res_parfum = recommander_local("Compare Élixir Sauvage Intense et Rose Douceur")
+        self.assertEqual(res_parfum['flacon_id'], 0)
+        self.assertEqual(res_parfum['parfums_existants_recommandes'], [])
+        self.assertIn('Élixir Sauvage Intense', res_parfum['message'])
+        self.assertIn('Rose Douceur', res_parfum['message'])
+
+        res_vague = recommander_local("Peux-tu comparer deux essences pour moi ?")
+        self.assertEqual(res_vague['flacon_id'], 0)
+        self.assertIn('noms', res_vague['message'].lower())
+
+    def test_avis_produit_essence_et_parfum(self):
+        res_ess = recommander_local("Quel est ton avis sur l'essence Oud Royal Boisé ?")
+        valid, err = validate_ia_response_schema(res_ess)
+        self.assertTrue(valid, msg=err)
+        self.assertEqual(res_ess['flacon_id'], 0)
+        self.assertEqual(res_ess['essences_pre_faites'], [])
+        self.assertIn('Oud Royal Boisé', res_ess['message'])
+        self.assertIn('300 FCFA/ml', res_ess['message'])
+
+        res_parfum = recommander_local("Que penses-tu du parfum Élixir Sauvage Intense ?")
+        self.assertEqual(res_parfum['flacon_id'], 0)
+        self.assertEqual(res_parfum['parfums_existants_recommandes'], [])
+        self.assertIn('Élixir Sauvage Intense', res_parfum['message'])
+        self.assertIn('Sauvage Dior', res_parfum['message'])
+
+    def test_budget_trop_petit_conserve_comportement_historique(self):
+        # Budget de 2000 FCFA : inférieur même au flacon 30 ml (2500 + 13.5*150 = 4525) et aucun parfum prêt <= 2000
+        res = recommander_local("Je veux un parfum à la vanille avec un budget de 2000 FCFA")
+        valid, err = validate_ia_response_schema(res)
+        self.assertTrue(valid, msg=err)
+        self.assertEqual(res['flacon_id'], 0)
+        self.assertEqual(res['essences_pre_faites'], [])
+        self.assertEqual(res['parfums_existants_recommandes'], [])
+        self.assertIn('2000 FCFA', res['message'])
+        self.assertIn('30 ml', res['message'])
+
+    @override_settings(GROQ_API_KEY='', HUGGINGFACE_API_KEY='', OLLAMA_URL='')
+    @patch.dict('os.environ', {
+        'LLM_PROVIDER': 'gemini',
+        'GEMINI_API_KEY': 'fake-key',
+        'GROQ_API_KEY': '',
+        'HUGGINGFACE_API_KEY': '',
+        'HF_API_KEY': '',
+        'OLLAMA_URL': '',
+    })
+    @patch('google.genai.Client')
+    def test_automatic_fallback_to_local_on_gemini_quota_error(self, mock_genai):
+        mock_genai.return_value.models.generate_content.side_effect = Exception("429 RESOURCE_EXHAUSTED quota exceeded")
+        res = demander_recommandation_ia("Je veux un parfum à la vanille 50ml")
+        self.assertNotIn('error', res)
+        self.assertEqual(res['flacon_id'], self.flacon_50.id)
+        self.assertEqual(res['essences_pre_faites'][0]['id'], self.essence_vanille.id)
+
+
+class LiaLocalAPITests(APITestCase):
+    def setUp(self):
+        User = get_user_model()
+        self.user = User.objects.create_user(
+            username='client_lia',
+            email='client_lia@example.com',
+            password='password123',
+            first_name='Marie',
+            telephone='+22507000001',
+        )
+        self.flacon = Flacon.objects.create(
+            nom='Flacon API 50ml',
+            reference_sku='FL-API-LOC',
+            contenance_ml=50,
+            prix_unitaire=Decimal('3000.00'),
+            stock_quantite=10,
+            actif=True,
+        )
+        self.essence = Essence.objects.create(
+            nom='Jasmin Étoilé',
+            marque='Grasse',
+            code_reference='ESS-JAS-API',
+            categorie='premium',
+            notes_coeur='Jasmin Sambac, Rose',
+            description_ia='Essence florale douce',
+            prix_par_ml=Decimal('100.00'),
+            actif=True,
+        )
+        LotEssence.objects.create(essence=self.essence, stock_ml=Decimal('100.00'), actif=True)
+
+    @patch.dict('os.environ', {'LLM_PROVIDER': 'local'})
+    def test_api_ia_recommandation_local_end_to_end(self):
+        self.client.force_authenticate(user=self.user)
+        resp = self.client.post(
+            '/api/v1/lab/ia-recommandation/',
+            {'prompt': 'Bonjour, je veux un parfum floral au jasmin'},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertIn('Marie', resp.data['message'])
+        self.assertEqual(resp.data['flacon']['id'], self.flacon.id)
+        self.assertEqual(len(resp.data['essences_pre_faites']), 1)
+        self.assertEqual(resp.data['essences_pre_faites'][0]['id'], self.essence.id)
+        self.assertAlmostEqual(resp.data['essences_pre_faites'][0]['quantite_ml'], 22.5, places=2)
+
+    def test_management_command_train_lia(self):
+        call_command('train_lia', evaluate=True)

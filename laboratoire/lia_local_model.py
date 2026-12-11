@@ -1,0 +1,1814 @@
+"""
+Moteur IA local et entraînable pour Lia (Accessoires Exclusifs).
+
+Conçu pour tourner sans GPU ni appel API externe sur un VPS standard (< 50 Mo RAM, < 30 ms/requête) :
+1. Classifieur d'intention supervisé (Naive Bayes Multinomial + TF-IDF unigrammes/bigrammes/n-grammes caractères)
+   entraîné à partir de `laboratoire/lia_training_data.json` et des conversations clients passées.
+2. Extracteur de contraintes (langue FR/EN du message courant, budget, contenance ml, genre, intensité, exclusions).
+3. Moteur de recherche & scoring olfactif multi-critères sur le catalogue réel en base
+   (Parfum, Essence + LotEssence en stock, Flacon, Accessoire, DiffuseurParfum).
+4. Compositeur sur-mesure respectant strictement la règle des 45 % et les vérifications de stock/budget.
+5. Générateur de réponses naturelles bilingues et résumeur local de conversation.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import random
+import re
+import threading
+import unicodedata
+from collections import Counter, defaultdict
+from datetime import datetime, timezone as dt_timezone
+from difflib import SequenceMatcher
+from pathlib import Path
+
+from django.db import models
+
+logger = logging.getLogger(__name__)
+
+BASE_DIR_LAB = Path(__file__).resolve().parent
+TRAINING_DATA_PATH = BASE_DIR_LAB / 'lia_training_data.json'
+MODEL_PATH = BASE_DIR_LAB / 'lia_model.json'
+
+_CACHED_MODEL = None
+_CACHED_MODEL_MTIME = None
+_MODEL_LOCK = threading.Lock()
+_CATALOG_CACHE: dict[str, tuple[tuple, list[dict]]] = {}
+_CATALOG_LOCK = threading.Lock()
+
+STOPWORDS_FR_EN = {
+    'le', 'la', 'les', 'un', 'une', 'des', 'du', 'de', 'd', 'l', 'et', 'ou', 'a', 'au', 'aux',
+    'en', 'dans', 'pour', 'par', 'avec', 'sans', 'sur', 'sous', 'ce', 'cet', 'cette', 'ces',
+    'mon', 'ma', 'mes', 'ton', 'ta', 'tes', 'son', 'sa', 'ses', 'notre', 'votre', 'leur',
+    'je', 'tu', 'il', 'elle', 'on', 'nous', 'vous', 'ils', 'elles', 'me', 'te', 'se', 'moi', 'toi',
+    'qui', 'que', 'quoi', 'quel', 'quelle', 'quels', 'quelles', 'est', 'sont', 'etre', 'avoir',
+    'veux', 'voudrais', 'cherche', 'souhaite', 'aimerais', 'besoin', 'peux', 'puis', 'fait', 'faire',
+    'pas', 'plus', 'moins', 'tres', 'trop', 'bien', 'bon', 'bonne', 'svp', 'plait', 'sil',
+    'the', 'a', 'an', 'and', 'or', 'of', 'in', 'to', 'for', 'with', 'without', 'on', 'at', 'is',
+    'are', 'am', 'i', 'you', 'he', 'she', 'it', 'we', 'they', 'my', 'your', 'me', 'want', 'need',
+    'looking', 'like', 'would', 'could', 'please', 'some', 'any', 'something', 'that', 'this',
+}
+
+FRENCH_CUES = {
+    'bonjour', 'bonsoir', 'salut', 'coucou', 'merci', 'je', 'veux', 'voudrais', 'cherche',
+    'souhaite', 'parfum', 'parfums', 'flacon', 'diffuseur', 'diffuseurs', 'accessoire',
+    'accessoires', 'pour', 'avec', 'sans', 'femme', 'homme', 'mixte', 'doux', 'douce',
+    'sucre', 'sucree', 'boise', 'boisee', 'frais', 'fraiche', 'floral', 'florale',
+    'soir', 'soiree', 'bureau', 'cadeau', 'offrir', 'budget', 'francs', 'moins', 'plus',
+    'cher', 'chere', 'plutot', 'autre', 'existant', 'existants', 'pret', 'prets', 'deja',
+    'comment', 'combien', 'livraison', 'paiement', 'inspire', 'tenace', 'voiture', 'maison',
+    'salon', 'sil', 'plait', 'madame', 'monsieur', 'copine', 'copain', 'mari',
+}
+
+ENGLISH_CUES = {
+    'hello', 'hi', 'hey', 'morning', 'evening', 'afternoon', 'thanks', 'thank', 'bye',
+    'goodbye', 'i', 'want', 'need', 'looking', 'would', 'perfume', 'perfumes', 'fragrance',
+    'fragrances', 'scent', 'scents', 'bottle', 'custom', 'bespoke', 'sweet', 'woody',
+    'fresh', 'floral', 'spicy', 'fruity', 'strong', 'light', 'soft', 'long', 'lasting',
+    'men', 'man', 'women', 'woman', 'unisex', 'gift', 'diffuser', 'diffusers', 'accessory',
+    'accessories', 'existing', 'ready', 'made', 'under', 'budget', 'cheaper', 'instead',
+    'without', 'recommend', 'suggest', 'surprise', 'please', 'how', 'what', 'which',
+    'inspired', 'car', 'room', 'home', 'office', 'evening',
+}
+
+
+def strip_accents(text: str) -> str:
+    if not text:
+        return ''
+    normalized = unicodedata.normalize('NFKD', str(text))
+    return ''.join(ch for ch in normalized if not unicodedata.combining(ch))
+
+
+def normalize_text(text: str) -> str:
+    if not text:
+        return ''
+    cleaned = strip_accents(text.lower())
+    cleaned = cleaned.replace('parfumperso', 'parfum perso').replace('surmesure', 'sur mesure').replace('ducoup', 'du coup')
+    cleaned = re.sub(r"['’`]", ' ', cleaned)
+    cleaned = re.sub(r'[^a-z0-9\s]+', ' ', cleaned)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    return cleaned
+
+
+def stem_token(token: str) -> str:
+    """Racine légère bilingue FR/EN sans dépendance externe."""
+    if len(token) <= 3:
+        return token
+    for suffix in (
+        'issements', 'issement', 'ations', 'ation', 'ements', 'ement',
+        'euses', 'euse', 'eux', 'aises', 'aise', 'iennes', 'ienne',
+        'ables', 'able', 'ities', 'ity', 'ings', 'ing', 'ness',
+        'es', 's', 'ee', 'e', 'ed', 'er', 'ly',
+    ):
+        if token.endswith(suffix) and len(token) - len(suffix) >= 3:
+            return token[: -len(suffix)]
+    return token
+
+
+def tokenize(text: str, remove_stopwords: bool = False) -> list[str]:
+    norm = normalize_text(text)
+    if not norm:
+        return []
+    tokens = norm.split()
+    if remove_stopwords:
+        tokens = [t for t in tokens if t not in STOPWORDS_FR_EN]
+    return [stem_token(t) for t in tokens if t]
+
+
+def extract_features(text: str) -> Counter:
+    """Extrait unigrammes, bigrammes et n-grammes de caractères pour tolérer les fautes."""
+    norm = normalize_text(text)
+    feats: Counter = Counter()
+    if not norm:
+        return feats
+
+    raw_words = norm.split()
+    stemmed_words = [stem_token(w) for w in raw_words]
+
+    for w, sw in zip(raw_words, stemmed_words):
+        feats[f'w:{sw}'] += 2.2
+        if w != sw:
+            feats[f'w:{w}'] += 1.2
+        if len(w) >= 4:
+            padded = f'^{w}$'
+            for i in range(len(padded) - 3):
+                feats[f'c4:{padded[i:i + 4]}'] += 0.25
+
+    for i in range(len(stemmed_words) - 1):
+        feats[f'b:{stemmed_words[i]}_{stemmed_words[i + 1]}'] += 2.5
+
+    return feats
+
+
+def detecter_langue(prompt: str) -> str:
+    """Détecte strictement la langue du message actuel ('fr' ou 'en')."""
+    if not prompt or not isinstance(prompt, str):
+        return 'fr'
+
+    # Accents français explicites
+    if re.search(r'[éèêëàâäîïôöùûüçœæ]', prompt.lower()):
+        return 'fr'
+
+    raw_words = normalize_text(prompt).split()
+    if not raw_words:
+        return 'fr'
+
+    fr_score = sum(1 for w in raw_words if w in FRENCH_CUES)
+    en_score = sum(1 for w in raw_words if w in ENGLISH_CUES)
+
+    # Marqueurs grammaticaux très forts
+    joined = f" {' '.join(raw_words)} "
+    if any(p in joined for p in (' i want ', ' i am ', ' i need ', ' good morning ', ' thank you ', ' looking for ', ' how do ')):
+        en_score += 2
+    if any(p in joined for p in (' je veux ', ' je cherche ', ' s il ', ' bonjour ', ' merci ', ' pour femme ', ' pour homme ')):
+        fr_score += 2
+
+    if en_score > fr_score:
+        return 'en'
+    return 'fr'
+
+
+def _parse_number(num_str: str, multiplier: str = '') -> float:
+    cleaned = num_str.strip().replace(' ', '')
+    # Gérer format 15.000 ou 15,000 comme séparateur de milliers
+    if re.match(r'^\d{1,3}([.,]\d{3})+$', cleaned):
+        cleaned = cleaned.replace('.', '').replace(',', '')
+    else:
+        cleaned = cleaned.replace(',', '.')
+    try:
+        val = float(cleaned)
+    except ValueError:
+        return 0.0
+    mult = (multiplier or '').lower()
+    if mult in ('k', 'mille', 'mil'):
+        val *= 1000.0
+    elif val < 1000 and not mult:
+        # Un montant < 1000 sans k/mille est rarement un budget en FCFA (sauf erreur)
+        pass
+    return val
+
+
+def extraire_contraintes(prompt: str) -> dict:
+    """Extrait budget, contenance ml, genre, intensité et exclusions olfactives."""
+    norm = normalize_text(prompt)
+    raw_lower = strip_accents((prompt or '').lower())
+
+    # 1. Contenance ml
+    quantite_demandee_ml = 0
+    ml_matches = re.findall(r'(\d+)\s*ml\b', raw_lower)
+    if ml_matches:
+        try:
+            quantite_demandee_ml = int(ml_matches[-1])
+        except ValueError:
+            quantite_demandee_ml = 0
+    elif any(k in norm for k in ('petit flacon', 'petite taille', 'small bottle', 'pocket')):
+        quantite_demandee_ml = 30
+    elif any(k in norm for k in ('grand flacon', 'grande taille', 'large bottle', 'big bottle')):
+        quantite_demandee_ml = 100
+
+    # 2. Budget max FCFA (en excluant les valeurs liées à "ml" et les montants annulés)
+    raw_sans_ml = re.sub(r'\d+\s*ml\b', ' ', raw_lower)
+    # Neutraliser les montants explicitement écartés ("pas 50000", "au lieu de 50000", "plutôt que 50000", "not 50000")
+    raw_sans_ml = re.sub(
+        r'\b(?:pas|non|plus|au\s+lieu\s+de|plutot\s+que|instead\s+of|not)\s+(?:de\s+)?\d[\d\s.,]*(?:\s*(?:k|mille|mil))?(?:\s*(?:fcfa|xaf|francs?|f\b))?',
+        ' ',
+        raw_sans_ml,
+    )
+    budget_max_fcfa = 0
+
+    budget_patterns = [
+        r'(?:budgetr?(?:\s+max(?:imum)?)?|moins\s+de|maximum|max|under|below|around|environ|pour|jusqu\s*a|finalement|disons|seulement|du\s*coup|ducoup|plutot|actually|instead|only)\s*(?:est\s+|de\s+|est\s+de\s+|a\s+|:\s*)?(\d[\d\s.,]*)\s*(k|mille|mil)?\s*(?:fcfa|francs?|xaf|f\b)?',
+        r'(\d[\d\s.,]*)\s*(k|mille|mil)?\s*(?:fcfa|xaf|francs?)\b',
+        r'(\d[\d\s.,]*)\s*(k|mille)\b',
+        r'(\d{4,})\s*f\b',
+    ]
+    budget_candidates: list[tuple[int, int]] = []
+    for pattern in budget_patterns:
+        for match in re.finditer(pattern, raw_sans_ml):
+            num_str, mult = match.group(1), match.group(2)
+            parsed_budget = _parse_number(num_str, mult)
+            if parsed_budget >= 500:
+                budget_candidates.append((match.end(), int(round(parsed_budget))))
+
+    if budget_candidates:
+        # En cas de révision dans la même phrase ("javais 50000 ... pour 20000"),
+        # on retient le montant valide mentionné le plus tardivement dans la phrase.
+        budget_candidates.sort(key=lambda item: item[0])
+        budget_max_fcfa = budget_candidates[-1][1]
+
+    # 3. Genre cible
+    genre = None
+    words = set(norm.split())
+    if words & {'homme', 'hommes', 'masculin', 'masculine', 'monsieur', 'mari', 'copain', 'papa', 'pere', 'garcon', 'men', 'man', 'male', 'husband', 'boyfriend'}:
+        genre = 'homme'
+    elif words & {'femme', 'femmes', 'feminin', 'feminine', 'madame', 'mademoiselle', 'copine', 'epouse', 'maman', 'mere', 'fille', 'women', 'woman', 'female', 'wife', 'girlfriend'}:
+        genre = 'femme'
+    elif words & {'mixte', 'unisexe', 'unisex'}:
+        genre = 'mixte'
+
+    # 4. Intensité
+    intensite = None
+    if any(p in norm for p in ('tres fort', 'tres forte', 'tres intense', 'extreme', 'very strong')):
+        intensite = 'très forte'
+    elif words & {'fort', 'forte', 'intense', 'intenses', 'tenace', 'tenaces', 'puissant', 'puissante', 'strong', 'powerful'} or 'longue tenue' in norm or 'long lasting' in norm:
+        intensite = 'forte'
+    elif words & {'leger', 'legere', 'discret', 'discrete', 'subtil', 'subtile', 'light', 'subtle'}:
+        intensite = 'légère'
+    elif words & {'moyen', 'moyenne', 'equilibre', 'equilibree', 'moderate', 'medium'}:
+        intensite = 'moyenne'
+
+    # 5. Exclusions ("sans vanille", "pas trop sucré", "without oud")
+    exclusions = []
+    for match in re.findall(r'(?:sans|pas de|pas trop|eviter|without|no)\s+([a-z0-9]+(?:\s+[a-z0-9]+)?)', norm):
+        for tok in tokenize(match, remove_stopwords=True):
+            if tok not in exclusions:
+                exclusions.append(tok)
+
+    return {
+        'budget_max_fcfa': budget_max_fcfa,
+        'quantite_demandee_ml': quantite_demandee_ml,
+        'genre': genre,
+        'intensite': intensite,
+        'exclusions': exclusions,
+    }
+
+
+class LiaNaiveBayesIntentClassifier:
+    """
+    Classifieur d'intention par Régression Logistique Multinomiale (Softmax + régularisation L2)
+    sur vecteurs TF-IDF (unigrammes, bigrammes et n-grammes de caractères), 100 % sérialisable en JSON.
+    """
+
+    def __init__(self, alpha: float = 0.05, epochs: int = 120, lr: float = 0.45, l2: float = 1e-4):
+        self.alpha = alpha
+        self.epochs = epochs
+        self.lr = lr
+        self.l2 = l2
+        self.weights: dict[str, dict[str, float]] = {}
+        self.biases: dict[str, float] = {}
+        self.idf: dict[str, float] = {}
+        self.classes: list[str] = []
+
+    def _vectorize(self, text: str) -> dict[str, float]:
+        feats = extract_features(text)
+        vec = {f: tf * self.idf[f] for f, tf in feats.items() if f in self.idf}
+        norm = math.sqrt(sum(v * v for v in vec.values())) or 1.0
+        return {f: v / norm for f, v in vec.items()}
+
+    def fit(self, samples: list[tuple[str, str]]) -> dict:
+        if not samples:
+            return {'num_samples': 0, 'num_classes': 0}
+
+        doc_features: list[tuple[Counter, str]] = []
+        df: Counter = Counter()
+        class_counts: Counter = Counter()
+
+        for text, label in samples:
+            feats = extract_features(text)
+            if not feats:
+                continue
+            doc_features.append((feats, label))
+            class_counts[label] += 1
+            for f in feats.keys():
+                df[f] += 1
+
+        n_docs = len(doc_features)
+        self.classes = sorted(class_counts.keys())
+        self.idf = {
+            f: math.log((n_docs + 1.0) / (freq + 1.0)) + 1.0
+            for f, freq in df.items()
+        }
+        vocab_size = max(1, len(self.idf))
+
+        train_vecs: list[tuple[dict[str, float], str]] = []
+        for feats, label in doc_features:
+            vec = {f: tf * self.idf[f] for f, tf in feats.items()}
+            norm = math.sqrt(sum(v * v for v in vec.values())) or 1.0
+            train_vecs.append(({f: v / norm for f, v in vec.items()}, label))
+
+        self.weights = {c: defaultdict(float) for c in self.classes}
+        self.biases = {c: 0.0 for c in self.classes}
+
+        rng = random.Random(42)
+        for ep in range(self.epochs):
+            rng.shuffle(train_vecs)
+            step = self.lr / (1.0 + 0.02 * ep)
+            for vec, y in train_vecs:
+                logits = {
+                    c: self.biases[c] + sum(self.weights[c].get(f, 0.0) * val for f, val in vec.items())
+                    for c in self.classes
+                }
+                max_l = max(logits.values())
+                exps = {c: math.exp(logits[c] - max_l) for c in self.classes}
+                tot = sum(exps.values()) or 1.0
+                for c in self.classes:
+                    err = (exps[c] / tot) - (1.0 if c == y else 0.0)
+                    self.biases[c] -= step * err
+                    w_c = self.weights[c]
+                    for f, val in vec.items():
+                        w_c[f] = w_c[f] * (1.0 - step * self.l2) - step * err * val
+
+        # Nettoyer les poids quasi-nuls pour alléger lia_model.json
+        self.weights = {
+            c: {f: round(w, 6) for f, w in w_dict.items() if abs(w) > 1e-4}
+            for c, w_dict in self.weights.items()
+        }
+        self.biases = {c: round(b, 6) for c, b in self.biases.items()}
+
+        return {
+            'num_samples': n_docs,
+            'num_classes': len(self.classes),
+            'vocab_size': vocab_size,
+        }
+
+    def predict(self, text: str) -> tuple[str, float, dict[str, float]]:
+        if not self.classes:
+            return 'parfum_sur_mesure', 0.0, {}
+
+        vec = self._vectorize(text)
+        logits = {
+            c: self.biases.get(c, 0.0) + sum(self.weights.get(c, {}).get(f, 0.0) * val for f, val in vec.items())
+            for c in self.classes
+        }
+
+        max_log = max(logits.values())
+        exp_scores = {c: math.exp(s - max_log) for c, s in logits.items()}
+        total_exp = sum(exp_scores.values()) or 1.0
+        probs = {c: v / total_exp for c, v in exp_scores.items()}
+
+        best_class = max(probs.items(), key=lambda item: item[1])[0]
+        return best_class, probs[best_class], probs
+
+    def to_dict(self) -> dict:
+        return {
+            'alpha': self.alpha,
+            'epochs': self.epochs,
+            'lr': self.lr,
+            'l2': self.l2,
+            'classes': self.classes,
+            'biases': self.biases,
+            'weights': self.weights,
+            'idf': self.idf,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> 'LiaNaiveBayesIntentClassifier':
+        obj = cls(
+            alpha=float(data.get('alpha', 0.05)),
+            epochs=int(data.get('epochs', 120)),
+            lr=float(data.get('lr', 0.45)),
+            l2=float(data.get('l2', 1e-4)),
+        )
+        obj.classes = list(data.get('classes', []))
+        obj.biases = dict(data.get('biases', {}))
+        obj.weights = dict(data.get('weights', {}))
+        obj.idf = dict(data.get('idf', {}))
+        return obj
+
+
+def load_training_data(data_path: Path | None = None) -> dict:
+    path = Path(data_path) if data_path else TRAINING_DATA_PATH
+    with open(path, 'r', encoding='utf-8') as fh:
+        return json.load(fh)
+
+
+def collect_conversation_training_samples(limit: int = 300) -> list[tuple[str, str]]:
+    """
+    Extrait automatiquement les vraies demandes clients réussies depuis IAConversationMessage
+    pour enrichir le classifieur local (distillation depuis les échanges passés).
+    """
+    samples: list[tuple[str, str]] = []
+    try:
+        from laboratoire.models import IAConversationMessage
+
+        conversations = (
+            IAConversationMessage.objects
+            .order_by('conversation_id', 'created_at')
+            .values('conversation_id', 'role', 'content', 'metadata')
+        )
+        prev_user_by_conv: dict[int, str] = {}
+        for msg in conversations:
+            conv_id = msg['conversation_id']
+            if msg['role'] == 'user':
+                prev_user_by_conv[conv_id] = msg['content']
+            elif msg['role'] == 'assistant' and conv_id in prev_user_by_conv:
+                user_text = (prev_user_by_conv.pop(conv_id) or '').strip()
+                meta = msg.get('metadata') or {}
+                if not user_text or not isinstance(meta, dict):
+                    continue
+
+                if meta.get('flacon_id') and meta.get('essences_pre_faites'):
+                    label = 'parfum_sur_mesure'
+                elif meta.get('parfums_existants_recommandes'):
+                    label = 'parfum_existant'
+                elif meta.get('diffuseurs') and not meta.get('accessoires'):
+                    label = 'diffuseur'
+                elif meta.get('accessoires'):
+                    label = 'accessoire'
+                else:
+                    continue
+
+                samples.append((user_text, label))
+                if len(samples) >= limit:
+                    break
+    except Exception as exc:
+        logger.debug(f"[LIA LOCAL] Impossible de lire IAConversationMessage: {exc}")
+    return samples
+
+
+def evaluate_classifier(samples: list[tuple[str, str]], folds: int = 5) -> dict:
+    """Évalue la précision du classifieur par validation croisée stratifiée."""
+    if len(samples) < folds:
+        clf = LiaNaiveBayesIntentClassifier()
+        clf.fit(samples)
+        correct = sum(1 for text, label in samples if clf.predict(text)[0] == label)
+        return {
+            'accuracy': round(correct / max(1, len(samples)), 4),
+            'correct': correct,
+            'total': len(samples),
+            'per_class': {},
+        }
+
+    by_class: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for text, label in samples:
+        by_class[label].append((text, label))
+
+    fold_buckets: list[list[tuple[str, str]]] = [[] for _ in range(folds)]
+    for label in sorted(by_class.keys()):
+        for idx, item in enumerate(by_class[label]):
+            fold_buckets[idx % folds].append(item)
+
+    total = 0
+    correct = 0
+    per_class_total: Counter = Counter()
+    per_class_correct: Counter = Counter()
+
+    for i in range(folds):
+        test_set = fold_buckets[i]
+        train_set = [item for j in range(folds) if j != i for item in fold_buckets[j]]
+        clf = LiaNaiveBayesIntentClassifier()
+        clf.fit(train_set)
+        for text, expected in test_set:
+            pred, _, _ = clf.predict(text)
+            total += 1
+            per_class_total[expected] += 1
+            if pred == expected:
+                correct += 1
+                per_class_correct[expected] += 1
+
+    per_class = {
+        label: round(per_class_correct[label] / max(1, cnt), 4)
+        for label, cnt in sorted(per_class_total.items())
+    }
+    return {
+        'accuracy': round(correct / max(1, total), 4),
+        'correct': correct,
+        'total': total,
+        'per_class': per_class,
+    }
+
+
+def train_and_save_model(
+    data_path: Path | None = None,
+    model_path: Path | None = None,
+    include_conversations: bool = False,
+    evaluate: bool = False,
+) -> dict:
+    """Entraîne le modèle local Lia et sauvegarde `laboratoire/lia_model.json`."""
+    global _CACHED_MODEL, _CACHED_MODEL_MTIME
+
+    training_data = load_training_data(data_path)
+    samples: list[tuple[str, str]] = []
+    for intent_name, examples in (training_data.get('intents') or {}).items():
+        for ex in examples or []:
+            if isinstance(ex, str) and ex.strip():
+                samples.append((ex.strip(), intent_name))
+
+    conv_count = 0
+    if include_conversations:
+        conv_samples = collect_conversation_training_samples()
+        conv_count = len(conv_samples)
+        samples.extend(conv_samples)
+
+    clf = LiaNaiveBayesIntentClassifier(alpha=0.05)
+    fit_stats = clf.fit(samples)
+
+    eval_stats = evaluate_classifier(samples) if evaluate else None
+
+    model_payload = {
+        'version': training_data.get('version', '1.0.0'),
+        'trained_at': datetime.now(dt_timezone.utc).isoformat(),
+        'training_stats': {
+            **fit_stats,
+            'conversation_samples_added': conv_count,
+        },
+        'classifier': clf.to_dict(),
+        'olfactory_lexicon': training_data.get('olfactory_lexicon', {}),
+        'faq_responses': training_data.get('faq_responses', []),
+    }
+
+    target_path = Path(model_path) if model_path else MODEL_PATH
+    with _MODEL_LOCK:
+        with open(target_path, 'w', encoding='utf-8') as fh:
+            json.dump(model_payload, fh, ensure_ascii=False, indent=2)
+
+        _CACHED_MODEL = model_payload
+        try:
+            _CACHED_MODEL_MTIME = target_path.stat().st_mtime
+        except OSError:
+            _CACHED_MODEL_MTIME = None
+
+    return {
+        'model_path': str(target_path),
+        'training_stats': model_payload['training_stats'],
+        'evaluation': eval_stats,
+    }
+
+
+def get_loaded_model() -> dict:
+    """Charge le modèle entraîné en mémoire (thread-safe) avec rechargement si `lia_model.json` change."""
+    global _CACHED_MODEL, _CACHED_MODEL_MTIME
+
+    with _MODEL_LOCK:
+        if MODEL_PATH.exists():
+            mtime = MODEL_PATH.stat().st_mtime
+            if _CACHED_MODEL is not None and _CACHED_MODEL_MTIME == mtime:
+                return _CACHED_MODEL
+            with open(MODEL_PATH, 'r', encoding='utf-8') as fh:
+                _CACHED_MODEL = json.load(fh)
+            _CACHED_MODEL_MTIME = mtime
+            return _CACHED_MODEL
+
+    # Entraînement initial à la volée si le fichier n'a pas encore été généré
+    train_and_save_model()
+    return _CACHED_MODEL
+
+
+def _expand_query_tokens(prompt: str, lexicon: dict[str, list[str]]) -> tuple[Counter, str]:
+    """
+    Transforme la requête client en vecteur de termes pondérés en utilisant le lexique olfactif.
+    Retourne (query_weights, normalized_prompt).
+    """
+    norm = normalize_text(prompt)
+    raw_words = norm.split()
+    weights: Counter = Counter()
+
+    for w in raw_words:
+        if w in STOPWORDS_FR_EN:
+            continue
+        sw = stem_token(w)
+        weights[sw] += 2.0
+        if w != sw:
+            weights[w] += 1.0
+
+        # Expansion olfactive directe et racinisée
+        for lex_key in (w, sw):
+            if lex_key in lexicon:
+                for syn in lexicon[lex_key]:
+                    syn_tok = stem_token(normalize_text(syn))
+                    if syn_tok:
+                        weights[syn_tok] += 1.0
+
+    # Expansion sur clés multi-mots ou préfixes du lexique
+    for lex_key, synonyms in lexicon.items():
+        if lex_key in norm and lex_key not in raw_words:
+            for syn in synonyms:
+                syn_tok = stem_token(normalize_text(syn))
+                if syn_tok:
+                    weights[syn_tok] += 0.9
+
+    return weights, norm
+
+
+def _score_catalogue_candidates(
+    prompt: str,
+    candidates: list[dict],
+    constraints: dict,
+    lexicon: dict[str, list[str]],
+) -> list[dict]:
+    """
+    Calcule un score de pertinence TF-IDF + attributs métier + correspondance floue
+    pour chaque item du catalogue (`doc_tokens`, `title_text`, `notes_text`, etc.).
+    """
+    if not candidates:
+        return []
+
+    query_weights, norm_prompt = _expand_query_tokens(prompt, lexicon)
+    exclusions = set(constraints.get('exclusions') or [])
+    wanted_genre = constraints.get('genre')
+    wanted_intensite = constraints.get('intensite')
+
+    # Calcul IDF local sur les candidats actifs
+    n_docs = len(candidates)
+    df: Counter = Counter()
+    for item in candidates:
+        for tok in set(item['tokens'].keys()):
+            df[tok] += 1
+
+    idf = {tok: math.log((n_docs + 1.0) / (freq + 1.0)) + 1.0 for tok, freq in df.items()}
+
+    scored = []
+    for item in candidates:
+        doc_tokens: Counter = item['tokens']
+        dot = 0.0
+        doc_norm_sq = 0.0
+        for tok, tf_weight in doc_tokens.items():
+            w = tf_weight * idf.get(tok, 1.0)
+            doc_norm_sq += w * w
+            if tok in query_weights:
+                dot += w * query_weights[tok] * idf.get(tok, 1.0)
+
+        q_norm_sq = sum((qw * idf.get(tok, 1.0)) ** 2 for tok, qw in query_weights.items())
+        cosine = dot / (math.sqrt(doc_norm_sq) * math.sqrt(q_norm_sq)) if (doc_norm_sq > 0 and q_norm_sq > 0) else 0.0
+
+        score = cosine * 3.0
+
+        # Correspondance exacte ou floue sur nom / marque / inspiré_de (ex: "sauvage dior", "baccarat")
+        title_norm = item.get('title_norm', '')
+        inspire_norm = item.get('inspire_norm', '')
+        if inspire_norm and (inspire_norm in norm_prompt or any(part in norm_prompt for part in inspire_norm.split() if len(part) >= 4)):
+            score += 2.5
+        if title_norm and any(part in norm_prompt for part in title_norm.split() if len(part) >= 4):
+            score += 1.6
+
+        # Tolérance fautes de frappe sur le nom / marque / inspiré_de (cible courte = ultra rapide)
+        meaningful_words = [w for w in norm_prompt.split() if len(w) >= 4 and w not in STOPWORDS_FR_EN]
+        title_words = [iw for iw in (title_norm + ' ' + inspire_norm).split() if len(iw) >= 4]
+        if title_words:
+            title_word_set = set(title_words)
+            for qw in meaningful_words:
+                if qw in title_word_set:
+                    continue
+                best_ratio = 0.0
+                for iw in title_words:
+                    if abs(len(qw) - len(iw)) <= 2:
+                        r = SequenceMatcher(None, qw, iw).ratio()
+                        if r > best_ratio:
+                            best_ratio = r
+                if best_ratio >= 0.82:
+                    score += best_ratio * 0.8
+
+        # Alignement genre
+        item_genre = item.get('genre_cible')
+        if wanted_genre and item_genre:
+            if item_genre == wanted_genre:
+                score += 0.55
+            elif item_genre == 'mixte':
+                score += 0.20
+            else:
+                score -= 0.45
+
+        # Alignement intensité
+        item_intensite = item.get('intensite')
+        if wanted_intensite and item_intensite:
+            if item_intensite == wanted_intensite:
+                score += 0.45
+            elif wanted_intensite == 'forte' and item_intensite == 'très forte':
+                score += 0.35
+
+        # Pénalité exclusions ("sans vanille")
+        if exclusions:
+            full_stemmed = set(doc_tokens.keys())
+            if exclusions & full_stemmed:
+                score -= 2.0
+
+        # Léger tie-breaker popularité
+        if item.get('is_featured'):
+            score += 0.08
+
+        scored.append({**item, 'score': score})
+
+    scored.sort(key=lambda x: x['score'], reverse=True)
+    return scored
+
+
+def _build_parfum_candidates(budget_max: int = 0) -> list[dict]:
+    from django.db import connection
+    from django.db.models import Count, Max
+    from catalogue.models import Parfum
+
+    base_qs = Parfum.objects.filter(actif=True, stock_quantite__gt=0)
+    agg = base_qs.aggregate(c=Count('id'), m=Max('date_modification'))
+    sig = (connection.alias, agg['c'] or 0, str(agg['m'] or ''))
+
+    with _CATALOG_LOCK:
+        cached = _CATALOG_CACHE.get('parfum')
+        if cached and cached[0] == sig:
+            candidates = cached[1]
+        else:
+            candidates = None
+
+    if candidates is None:
+        qs = base_qs.select_related('categorie').prefetch_related('tags_associes__tag')
+        candidates = []
+        for p in qs:
+            tags_text = ' '.join(f"{ta.tag.nom} {ta.valeur}" for ta in p.tags_associes.all() if ta.valeur)
+            title_str = f"{p.nom} {p.marque}"
+            notes_str = f"{p.notes_tete} {p.notes_coeur} {p.notes_fond} {tags_text}"
+            desc_str = f"{p.description_courte} {p.description_longue} {p.description_ia} {p.categorie.nom if p.categorie else ''}"
+
+            tokens = Counter()
+            for tok in tokenize(title_str, remove_stopwords=True):
+                tokens[tok] += 3.0
+            for tok in tokenize(p.inspire_de or '', remove_stopwords=True):
+                tokens[tok] += 3.2
+            for tok in tokenize(notes_str, remove_stopwords=True):
+                tokens[tok] += 2.5
+            for tok in tokenize(f"{p.genre_cible} {p.intensite}", remove_stopwords=True):
+                tokens[tok] += 2.0
+            for tok in tokenize(desc_str, remove_stopwords=True):
+                tokens[tok] += 1.2
+
+            candidates.append({
+                'obj': p,
+                'id': p.id,
+                'nom': p.nom,
+                'prix': float(p.prix_actuel),
+                'prix_unitaire': float(p.prix_unitaire),
+                'contenance_ml': p.contenance_ml,
+                'genre_cible': p.genre_cible,
+                'intensite': p.intensite,
+                'title_norm': normalize_text(title_str),
+                'inspire_norm': normalize_text(p.inspire_de or ''),
+                'notes_norm': normalize_text(notes_str),
+                'is_featured': bool(p.est_bestseller or p.est_hotseller),
+                'tokens': tokens,
+            })
+        with _CATALOG_LOCK:
+            _CATALOG_CACHE['parfum'] = (sig, candidates)
+
+    if budget_max > 0:
+        return [c for c in candidates if c['prix_unitaire'] <= budget_max]
+    return candidates
+
+
+def _build_essence_candidates() -> list[dict]:
+    from django.db import connection
+    from django.db.models import Count, Max, Sum
+    from catalogue.models import Essence, LotEssence
+
+    lots_qs = LotEssence.objects.filter(actif=True, stock_ml__gt=0)
+    lot_agg = lots_qs.aggregate(c=Count('id'), s=Sum('stock_ml'))
+    ess_agg = Essence.objects.filter(actif=True, prix_par_ml__gt=0).aggregate(c=Count('id'), m=Max('date_modification'))
+    sig = (
+        connection.alias,
+        ess_agg['c'] or 0,
+        str(ess_agg['m'] or ''),
+        lot_agg['c'] or 0,
+        str(lot_agg['s'] or ''),
+    )
+
+    with _CATALOG_LOCK:
+        cached = _CATALOG_CACHE.get('essence')
+        if cached and cached[0] == sig:
+            return cached[1]
+
+    stock_by_essence: dict[int, float] = defaultdict(float)
+    for row in lots_qs.values('essence_id', 'stock_ml'):
+        stock_by_essence[row['essence_id']] += float(row['stock_ml'])
+
+    essences = (
+        Essence.objects
+        .filter(actif=True, prix_par_ml__gt=0, id__in=list(stock_by_essence.keys()))
+        .prefetch_related('tags_associes__tag')
+    )
+
+    candidates = []
+    for e in essences:
+        tags_text = ' '.join(f"{ta.tag.nom} {ta.valeur}" for ta in e.tags_associes.all() if ta.valeur)
+        title_str = f"{e.nom} {e.marque}"
+        notes_str = f"{e.notes_tete} {e.notes_coeur} {e.notes_fond} {tags_text}"
+        desc_str = f"{e.description} {e.description_ia} {e.categorie}"
+
+        tokens = Counter()
+        for tok in tokenize(title_str, remove_stopwords=True):
+            tokens[tok] += 3.0
+        for tok in tokenize(notes_str, remove_stopwords=True):
+            tokens[tok] += 2.6
+        for tok in tokenize(f"{e.genre_cible} {e.intensite}", remove_stopwords=True):
+            tokens[tok] += 2.0
+        for tok in tokenize(desc_str, remove_stopwords=True):
+            tokens[tok] += 1.2
+
+        candidates.append({
+            'obj': e,
+            'id': e.id,
+            'nom': e.nom,
+            'marque': e.marque,
+            'prix_par_ml': float(e.prix_par_ml),
+            'stock_ml': stock_by_essence.get(e.id, 0.0),
+            'genre_cible': e.genre_cible,
+            'intensite': e.intensite,
+            'notes_resume': ', '.join(x for x in [e.notes_tete, e.notes_coeur, e.notes_fond] if x),
+            'title_norm': normalize_text(title_str),
+            'inspire_norm': '',
+            'notes_norm': normalize_text(notes_str),
+            'is_featured': e.categorie == 'super_premium',
+            'tokens': tokens,
+        })
+
+    with _CATALOG_LOCK:
+        _CATALOG_CACHE['essence'] = (sig, candidates)
+    return candidates
+
+
+def _build_accessory_and_diffuser_candidates(budget_max: int = 0) -> tuple[list[dict], list[dict]]:
+    from catalogue.models import Accessoire, DiffuseurParfum
+
+    acc_qs = Accessoire.objects.filter(actif=True, stock_quantite__gt=0).prefetch_related('tags_associes__tag')
+    diff_qs = DiffuseurParfum.objects.filter(actif=True, stock_quantite__gt=0)
+
+    if budget_max > 0:
+        acc_qs = acc_qs.filter(prix_unitaire__lte=budget_max)
+        diff_qs = diff_qs.filter(prix_unitaire__lte=budget_max)
+
+    acc_candidates = []
+    for a in acc_qs:
+        tags_text = ' '.join(f"{ta.tag.nom} {ta.valeur}" for ta in a.tags_associes.all() if ta.valeur)
+        type_nom = a.type_accessoire.nom if a.type_accessoire else ''
+        title_str = f"{a.nom} {a.marque} {type_nom}"
+        desc_str = f"{a.description_courte} {a.description_longue} {a.matiere} {a.couleur} {tags_text}"
+
+        tokens = Counter()
+        for tok in tokenize(title_str, remove_stopwords=True):
+            tokens[tok] += 3.0
+        for tok in tokenize(desc_str, remove_stopwords=True):
+            tokens[tok] += 1.5
+
+        acc_candidates.append({
+            'obj': a,
+            'id': a.id,
+            'nom': a.nom,
+            'prix': float(a.prix_actuel),
+            'genre_cible': None,
+            'intensite': None,
+            'title_norm': normalize_text(title_str),
+            'inspire_norm': '',
+            'notes_norm': normalize_text(desc_str),
+            'is_featured': bool(a.est_bestseller or a.est_hotseller),
+            'tokens': tokens,
+        })
+
+    diff_candidates = []
+    for d in diff_qs:
+        title_str = f"{d.nom} {d.marque} diffuseur ambiance"
+        desc_str = f"{d.description} {d.materiau} {d.couleur}"
+
+        tokens = Counter()
+        for tok in tokenize(title_str, remove_stopwords=True):
+            tokens[tok] += 3.0
+        for tok in tokenize(desc_str, remove_stopwords=True):
+            tokens[tok] += 1.5
+
+        prix = float(d.prix_promotionnel if d.prix_promotionnel is not None else d.prix_unitaire)
+        diff_candidates.append({
+            'obj': d,
+            'id': d.id,
+            'nom': d.nom,
+            'prix': prix,
+            'genre_cible': None,
+            'intensite': None,
+            'title_norm': normalize_text(title_str),
+            'inspire_norm': '',
+            'notes_norm': normalize_text(desc_str),
+            'is_featured': bool(d.est_bestseller or d.est_hotseller),
+            'tokens': tokens,
+        })
+
+    return acc_candidates, diff_candidates
+
+
+def _select_best_flacon(quantite_demandee_ml: int = 0, budget_max: int = 0):
+    from catalogue.models import Flacon
+
+    flacons = list(Flacon.objects.filter(actif=True))
+    if not flacons:
+        return None
+
+    # Préférer les flacons en stock s'il y en a
+    in_stock = [f for f in flacons if (f.stock_quantite or 0) > 0]
+    pool = in_stock if in_stock else flacons
+
+    if quantite_demandee_ml > 0:
+        pool.sort(key=lambda f: (abs(f.contenance_ml - quantite_demandee_ml), f.contenance_ml))
+        return pool[0]
+
+    # Sinon privilégier 50ml, puis 30ml, puis 100ml
+    preferred_target = 30 if (0 < budget_max < 12000) else 50
+    pool.sort(key=lambda f: (abs(f.contenance_ml - preferred_target), float(f.prix_unitaire)))
+    return pool[0]
+
+
+def _compose_custom_perfume(
+    prompt: str,
+    constraints: dict,
+    lexicon: dict[str, list[str]],
+    lang: str,
+    prenom: str = '',
+) -> dict:
+    """
+    Sélectionne le meilleur flacon et un accord de 1 à 3 essences en stock suffisant,
+    puis applique la règle des 45 % et le contrôle budgétaire.
+    """
+    from laboratoire.utils_ia import ajuster_composition_45_percent, verifier_budget_reponse
+
+    budget = constraints.get('budget_max_fcfa') or 0
+    wanted_ml = constraints.get('quantite_demandee_ml') or 0
+
+    flacon = _select_best_flacon(quantite_demandee_ml=wanted_ml, budget_max=budget)
+    essence_candidates = _build_essence_candidates()
+    ranked_essences = _score_catalogue_candidates(prompt, essence_candidates, constraints, lexicon)
+
+    if not flacon or not ranked_essences:
+        # Repli intelligent sur les parfums prêts à l'emploi en stock
+        parfum_candidates = _build_parfum_candidates(budget_max=budget)
+        ranked_parfums = _score_catalogue_candidates(prompt, parfum_candidates, constraints, lexicon)[:3]
+        if ranked_parfums:
+            noms = ', '.join(p['nom'] for p in ranked_parfums)
+            msg = (
+                f"{prenom + ', nous' if prenom else 'Nous'} n'avons pas les éléments pour une création sur-mesure en ce moment, mais je vous recommande ces parfums prêts à l'emploi : {noms}."
+                if lang == 'fr'
+                else f"{prenom + ', we' if prenom else 'We'} cannot build a custom bottle right now, so I recommend these ready-to-wear perfumes: {noms}."
+            )
+            return {
+                'message': msg,
+                'quantite_demandee_ml': wanted_ml,
+                'budget_max_fcfa': budget,
+                'flacon_id': 0,
+                'essences_pre_faites': [],
+                'ingredients_sur_mesure': [],
+                'parfums_existants_recommandes': [p['id'] for p in ranked_parfums],
+                'accessoires': [],
+                'diffuseurs': [],
+            }
+        msg = (
+            "Nous n'avons actuellement pas de flacon ou d'essence disponible en stock pour cette création sur-mesure."
+            if lang == 'fr'
+            else "We currently do not have an available bottle or essence in stock for this custom creation."
+        )
+        return {
+            'message': msg,
+            'quantite_demandee_ml': 0,
+            'budget_max_fcfa': budget,
+            'flacon_id': 0,
+            'essences_pre_faites': [],
+            'ingredients_sur_mesure': [],
+            'parfums_existants_recommandes': [],
+            'accessoires': [],
+            'diffuseurs': [],
+        }
+
+    volume_45 = round(float(flacon.contenance_ml) * 0.45, 2)
+
+    # Choisir 1 à 3 essences pertinentes & compatibles (score positif et stock suffisant)
+    essences_suffisantes = [e for e in ranked_essences if e['stock_ml'] >= volume_45 * 0.25]
+    if not essences_suffisantes:
+        essences_suffisantes = ranked_essences
+
+    top_score = essences_suffisantes[0]['score']
+    compatibles = [essences_suffisantes[0]]
+    for cand in essences_suffisantes[1:]:
+        if cand['score'] > 0.05 and (top_score <= 0.3 or cand['score'] >= top_score * 0.20):
+            compatibles.append(cand)
+        if len(compatibles) >= 3:
+            break
+
+    chosen = []
+    if len(compatibles) >= 3 and compatibles[0]['stock_ml'] >= volume_45 * 0.50:
+        weights_ratio = [0.50, 0.30, 0.20]
+        candidate_slice = compatibles[:3]
+        if all(c['stock_ml'] >= volume_45 * r for c, r in zip(candidate_slice, weights_ratio)):
+            chosen = [
+                {'id': c['id'], 'quantite_ml': round(volume_45 * r, 2), 'meta': c}
+                for c, r in zip(candidate_slice, weights_ratio)
+            ]
+
+    if not chosen and len(compatibles) >= 2:
+        weights_ratio = [0.60, 0.40]
+        candidate_slice = compatibles[:2]
+        if all(c['stock_ml'] >= volume_45 * r for c, r in zip(candidate_slice, weights_ratio)):
+            chosen = [
+                {'id': c['id'], 'quantite_ml': round(volume_45 * r, 2), 'meta': c}
+                for c, r in zip(candidate_slice, weights_ratio)
+            ]
+
+    if not chosen:
+        top = max(essences_suffisantes, key=lambda x: (x['stock_ml'] >= volume_45, x['score']))
+        chosen = [{'id': top['id'], 'quantite_ml': volume_45, 'meta': top}]
+
+    essences_payload = [{'id': c['id'], 'quantite_ml': c['quantite_ml']} for c in chosen]
+    noms_essences = ' et '.join(c['meta']['nom'] for c in chosen) if len(chosen) == 2 else (
+        f"{chosen[0]['meta']['nom']}, {chosen[1]['meta']['nom']} et {chosen[2]['meta']['nom']}"
+        if len(chosen) == 3
+        else chosen[0]['meta']['nom']
+    )
+
+    prefix = f"{prenom}, " if prenom else ""
+    if lang == 'fr':
+        message = (
+            f"{prefix}je vous ai composé une création sur-mesure en flacon de {flacon.contenance_ml} ml "
+            f"alliant {noms_essences} pour correspondre exactement à votre envie."
+        )
+        # Capitaliser proprement si pas de prénom
+        if not prenom:
+            message = message[0].upper() + message[1:]
+    else:
+        noms_en = ' and '.join(c['meta']['nom'] for c in chosen) if len(chosen) == 2 else (
+            f"{chosen[0]['meta']['nom']}, {chosen[1]['meta']['nom']} and {chosen[2]['meta']['nom']}"
+            if len(chosen) == 3
+            else chosen[0]['meta']['nom']
+        )
+        message = (
+            f"{prefix}I have crafted a bespoke {flacon.contenance_ml} ml fragrance blending {noms_en} "
+            f"to match your preferences."
+        )
+        if not prenom:
+            message = message[0].upper() + message[1:]
+
+    raw_response = {
+        'message': message,
+        'quantite_demandee_ml': wanted_ml or flacon.contenance_ml,
+        'budget_max_fcfa': budget,
+        'flacon_id': flacon.id,
+        'essences_pre_faites': essences_payload,
+        'ingredients_sur_mesure': [],
+        'parfums_existants_recommandes': [],
+        'accessoires': [],
+        'diffuseurs': [],
+    }
+
+    raw_response = ajuster_composition_45_percent(raw_response)
+    raw_response = verifier_budget_reponse(raw_response, prompt)
+
+    # Si le budget était trop petit même pour le plus petit flacon, regarder s'il existe un parfum prêt à l'emploi dans ce budget
+    if raw_response.get('flacon_id') == 0 and budget > 0:
+        parfums_budget = _score_catalogue_candidates(
+            prompt, _build_parfum_candidates(budget_max=budget), constraints, lexicon
+        )[:3]
+        if parfums_budget:
+            noms_p = ', '.join(p['nom'] for p in parfums_budget)
+            raw_response['parfums_existants_recommandes'] = [p['id'] for p in parfums_budget]
+            raw_response['message'] = (
+                f"{prefix}le sur-mesure dépasse votre budget de {budget} FCFA, mais je vous recommande ces parfums prêts à l'emploi adaptés : {noms_p}."
+                if lang == 'fr'
+                else f"{prefix}a custom creation exceeds your {budget} FCFA budget, so I recommend these ready-to-wear perfumes instead: {noms_p}."
+            )
+            if not prenom:
+                raw_response['message'] = raw_response['message'][0].upper() + raw_response['message'][1:]
+
+    return raw_response
+
+
+def _match_faq(prompt: str, faq_list: list[dict], lang: str) -> str | None:
+    norm = normalize_text(prompt)
+    q_tokens = set(tokenize(prompt, remove_stopwords=True))
+    best_score = 0.0
+    best_faq = None
+
+    for faq in faq_list:
+        for pat in faq.get('patterns', []):
+            pat_norm = normalize_text(pat)
+            if pat_norm and pat_norm in norm:
+                return faq['answer_en'] if lang == 'en' else faq['answer_fr']
+            pat_tokens = set(tokenize(pat, remove_stopwords=True))
+            if pat_tokens and q_tokens:
+                overlap = len(pat_tokens & q_tokens) / max(1, len(pat_tokens))
+                if overlap > best_score:
+                    best_score = overlap
+                    best_faq = faq
+
+    if best_faq and best_score >= 0.65:
+        return best_faq['answer_en'] if lang == 'en' else best_faq['answer_fr']
+    return None
+
+
+def _build_empty_response(message: str, quantite_demandee_ml: int = 0, budget_max_fcfa: int = 0) -> dict:
+    return {
+        'message': message,
+        'quantite_demandee_ml': quantite_demandee_ml,
+        'budget_max_fcfa': budget_max_fcfa,
+        'flacon_id': 0,
+        'essences_pre_faites': [],
+        'ingredients_sur_mesure': [],
+        'parfums_existants_recommandes': [],
+        'accessoires': [],
+        'diffuseurs': [],
+    }
+
+
+def _generer_reponse_discussion(prompt: str, lang: str, prenom: str = '') -> str:
+    """Génère une réponse conversationnelle naturelle sans forcer de vente."""
+    norm = normalize_text(prompt)
+    appel = f" {prenom}" if prenom else ""
+
+    if any(k in norm for k in ('qui es tu', 'comment tu t appelles', 'tu es un robot', 'who are you', 'what is your name', 'are you an ai', 'human')):
+        return (
+            f"Je suis Numba AI{appel}, votre conseillère virtuelle chez Accessoires Exclusifs. Je suis toujours ravie de discuter avec vous ou de vous guider dans l'univers des parfums quand vous le souhaitez !"
+            if lang == 'fr'
+            else f"I am Numba AI{appel}, your virtual advisor at Accessoires Exclusifs. I am always happy to chat with you or guide you through our fragrances whenever you like!"
+        )
+
+    if any(k in norm for k in ('tu vas bien', 'ca va', 'comment se passe', 'how is your day', 'how are you')):
+        return (
+            f"Je vais très bien merci{appel}, et j'espère que votre journée se passe à merveille ! De quoi avez-vous envie de parler aujourd'hui ?"
+            if lang == 'fr'
+            else f"I am doing wonderfully thank you{appel}, and I hope your day is going great! What would you like to talk about today?"
+        )
+
+    if any(k in norm for k in ('fatigue', 'ennuie', 'chaud', 'triste', 'tired', 'bored')):
+        return (
+            f"Je vous comprends tout à fait{appel}, j'espère que la suite de votre journée sera plus douce et reposante. Je reste là si vous avez simplement envie de discuter."
+            if lang == 'fr'
+            else f"I completely understand{appel}, and I hope the rest of your day feels much lighter and relaxing. I am right here if you just feel like chatting."
+        )
+
+    if any(k in norm for k in ('gentille', 'intelligente', 'super', 'nice', 'smart')):
+        return (
+            f"Merci beaucoup pour ce gentil compliment{appel}, cela me fait vraiment plaisir ! Je reste à votre écoute dès que vous avez besoin."
+            if lang == 'fr'
+            else f"Thank you so much for the kind words{appel}, that really makes me happy! I am always here whenever you need me."
+        )
+
+    return (
+        f"Avec plaisir{appel}, je suis là pour discuter avec vous en toute simplicité ! Si à un moment vous souhaitez un conseil olfactif ou comparer des senteurs, n'hésitez pas."
+        if lang == 'fr'
+        else f"With pleasure{appel}, I am right here for a friendly chat! Anytime you want fragrance advice or want to compare scents, just let me know."
+    )
+
+
+def _clean_comparison_fragment(fragment: str) -> str:
+    norm = normalize_text(fragment)
+    filler = {
+        'l', 'la', 'le', 'les', 'un', 'une', 'des', 'de', 'du', 'd', 'ces', 'deux', 'two', 'these',
+        'essence', 'essences', 'parfum', 'parfums', 'perfume', 'perfumes', 'fragrance', 'fragrances',
+        'lequel', 'laquelle', 'quel', 'quelle', 'est', 'meilleur', 'meilleure', 'mieux', 'choisir',
+        'tient', 'plus', 'longtemps', 'sil', 'te', 'plait', 'vous', 'please', 'which', 'one', 'is',
+        'better', 'between', 'lasts', 'longer', 'pour', 'moi', 'for', 'me',
+    }
+    words = [w for w in norm.split() if w not in filler]
+    return ' '.join(words).strip()
+
+
+def _extract_comparison_targets(prompt: str) -> tuple[str, str]:
+    norm = normalize_text(prompt)
+    patterns = (
+        r'\bentre\s+(.+?)\s+(?:et|and)\s+(.+)$',
+        r'\bbetween\s+(.+?)\s+(?:and|et)\s+(.+)$',
+        r'\bcompar\w*\s+(?:entre\s+)?(.+?)\s+(?:et|avec|and|to|with)\s+(.+)$',
+        r'^(.+?)\s+(?:vs|versus)\s+(.+)$',
+    )
+    for pat in patterns:
+        m = re.search(pat, norm)
+        if m:
+            part_a = _clean_comparison_fragment(m.group(1))
+            part_b = _clean_comparison_fragment(m.group(2))
+            return part_a, part_b
+    return '', ''
+
+
+def _format_notes_label(obj, lang: str) -> str:
+    notes = [n.strip() for n in (getattr(obj, 'notes_tete', ''), getattr(obj, 'notes_coeur', ''), getattr(obj, 'notes_fond', '')) if n and n.strip()]
+    if notes:
+        return ', '.join(notes)
+    desc = (getattr(obj, 'description_ia', '') or getattr(obj, 'description_courte', '') or getattr(obj, 'description', '') or '').strip()
+    if desc:
+        return desc[:90]
+    return 'notes équilibrées' if lang == 'fr' else 'balanced notes'
+
+
+def _comparer_produits(prompt: str, lexicon: dict, lang: str, prenom: str = '') -> dict:
+    """Compare objectivement 2 essences ou 2 parfums réels du catalogue sans forcer une vente."""
+    part_a, part_b = _extract_comparison_targets(prompt)
+    if not part_a or not part_b:
+        msg = (
+            f"{prenom + ', dites-moi' if prenom else 'Dites-moi'} simplement les noms des deux essences ou parfums que vous souhaitez comparer et je vous détaillerai leurs notes, leur intensité et leur prix."
+            if lang == 'fr'
+            else f"{prenom + ', simply' if prenom else 'Simply'} tell me the names of the two essences or perfumes you would like to compare and I will detail their notes, intensity, and prices."
+        )
+        return _build_empty_response(msg)
+
+    norm = normalize_text(prompt)
+    words = set(norm.split())
+    mentions_essence = bool(words & {'essence', 'essences'})
+    mentions_parfum = bool(words & {'parfum', 'parfums', 'perfume', 'perfumes', 'fragrance', 'fragrances'})
+
+    def _pick_pair(candidates: list[dict]) -> tuple[dict | None, dict | None, float]:
+        if len(candidates) < 2:
+            return None, None, -1.0
+        scored_a = _score_catalogue_candidates(part_a, candidates, {}, lexicon)
+        if not scored_a or scored_a[0]['score'] <= 0.15:
+            return None, None, -1.0
+        item_a = scored_a[0]
+        remaining = [c for c in candidates if c['id'] != item_a['id']]
+        scored_b = _score_catalogue_candidates(part_b, remaining, {}, lexicon)
+        if not scored_b or scored_b[0]['score'] <= 0.15:
+            return None, None, -1.0
+        item_b = scored_b[0]
+        return item_a, item_b, item_a['score'] + item_b['score']
+
+    essences = _build_essence_candidates()
+    parfums = _build_parfum_candidates(budget_max=0)
+
+    ea, eb, e_score = _pick_pair(essences)
+    pa, pb, p_score = _pick_pair(parfums)
+
+    use_essence = False
+    use_parfum = False
+    if mentions_essence and ea and eb:
+        use_essence = True
+    elif mentions_parfum and not mentions_essence and pa and pb:
+        use_parfum = True
+    elif ea and eb and (not pa or e_score >= p_score):
+        use_essence = True
+    elif pa and pb:
+        use_parfum = True
+
+    if not use_essence and not use_parfum:
+        msg = (
+            f"{prenom + ', je' if prenom else 'Je'} n'ai pas retrouvé ces deux références exactes en stock pour les comparer. Pouvez-vous préciser leurs noms exacts ?"
+            if lang == 'fr'
+            else f"{prenom + ', I' if prenom else 'I'} could not find both exact items in stock to compare them. Could you please specify their exact names?"
+        )
+        return _build_empty_response(msg)
+
+    prefix = f"{prenom}, " if prenom else ""
+    if use_essence:
+        obj_a, obj_b = ea['obj'], eb['obj']
+        notes_a = _format_notes_label(obj_a, lang)
+        notes_b = _format_notes_label(obj_b, lang)
+        int_a = obj_a.intensite or 'moyenne'
+        int_b = obj_b.intensite or 'moyenne'
+        prix_a = int(round(float(obj_a.prix_par_ml)))
+        prix_b = int(round(float(obj_b.prix_par_ml)))
+        if lang == 'fr':
+            msg = (
+                f"{prefix}voici la différence entre ces deux essences : "
+                f"{obj_a.nom} ({obj_a.get_categorie_display()}, {prix_a} FCFA/ml, intensité {int_a}, {obj_a.genre_cible}) révèle des notes de {notes_a}, "
+                f"tandis que {obj_b.nom} ({obj_b.get_categorie_display()}, {prix_b} FCFA/ml, intensité {int_b}, {obj_b.genre_cible}) offre {notes_b}. "
+                f"Vous pouvez choisir l'une selon votre style ou me demander de les marier dans une création sur-mesure."
+            )
+            if not prenom:
+                msg = msg[0].upper() + msg[1:]
+        else:
+            msg = (
+                f"{prefix}here is the comparison between those two essences: "
+                f"{obj_a.nom} ({prix_a} FCFA/ml, {int_a} intensity, {obj_a.genre_cible}) highlights {notes_a}, "
+                f"whereas {obj_b.nom} ({prix_b} FCFA/ml, {int_b} intensity, {obj_b.genre_cible}) features {notes_b}. "
+                f"You can pick your favorite or ask me to blend both into a bespoke fragrance."
+            )
+            if not prenom:
+                msg = msg[0].upper() + msg[1:]
+        return _build_empty_response(msg)
+
+    obj_a, obj_b = pa['obj'], pb['obj']
+    notes_a = _format_notes_label(obj_a, lang)
+    notes_b = _format_notes_label(obj_b, lang)
+    int_a = obj_a.intensite or 'moyenne'
+    int_b = obj_b.intensite or 'moyenne'
+    prix_a = int(round(float(obj_a.prix_actuel)))
+    prix_b = int(round(float(obj_b.prix_actuel)))
+    if lang == 'fr':
+        msg = (
+            f"{prefix}comparatif entre ces deux parfums : "
+            f"{obj_a.nom} ({obj_a.contenance_ml} ml, {prix_a} FCFA, intensité {int_a}, {obj_a.genre_cible}) mise sur {notes_a}, "
+            f"alors que {obj_b.nom} ({obj_b.contenance_ml} ml, {prix_b} FCFA, intensité {int_b}, {obj_b.genre_cible}) propose {notes_b}."
+        )
+        if not prenom:
+            msg = msg[0].upper() + msg[1:]
+    else:
+        msg = (
+            f"{prefix}comparison between those two perfumes: "
+            f"{obj_a.nom} ({obj_a.contenance_ml} ml, {prix_a} FCFA, {int_a} intensity, {obj_a.genre_cible}) features {notes_a}, "
+            f"while {obj_b.nom} ({obj_b.contenance_ml} ml, {prix_b} FCFA, {int_b} intensity, {obj_b.genre_cible}) offers {notes_b}."
+        )
+        if not prenom:
+            msg = msg[0].upper() + msg[1:]
+    return _build_empty_response(msg)
+
+
+def _clean_review_target(prompt: str) -> str:
+    norm = normalize_text(prompt)
+    filler = {
+        'quel', 'quelle', 'est', 'ton', 'votre', 'avis', 'sur', 'que', 'penses', 'pensez', 'tu',
+        'vous', 'de', 'du', 'des', 'd', 'l', 'la', 'le', 'les', 'ce', 'cet', 'cette', 'un', 'une',
+        'parle', 'parler', 'moi', 'decris', 'decrire', 'vaut', 'coup', 'bien', 'tient', 'il', 'elle',
+        'recommandes', 'recommander', 'adapte', 'essence', 'essences', 'parfum', 'parfums',
+        'diffuseur', 'diffuseurs', 'accessoire', 'accessoires', 'perfume', 'perfumes', 'fragrance',
+        'what', 'do', 'you', 'think', 'of', 'about', 'your', 'opinion', 'review', 'on', 'tell', 'me',
+        'is', 'it', 'good', 'does', 'last', 'long', 'how', 'would', 'recommend', 'this', 'the',
+    }
+    words = [w for w in norm.split() if w not in filler]
+    return ' '.join(words).strip()
+
+
+def _donner_avis_produit(prompt: str, lexicon: dict, lang: str, prenom: str = '') -> dict:
+    """Donne un avis argumenté sur un produit précis (Essence, Parfum, Accessoire, Diffuseur)."""
+    target_query = _clean_review_target(prompt)
+    if not target_query:
+        msg = (
+            f"{prenom + ', dites-moi' if prenom else 'Dites-moi'} le nom de l'essence, du parfum, du diffuseur ou de l'accessoire sur lequel vous souhaitez mon avis !"
+            if lang == 'fr'
+            else f"{prenom + ', tell me' if prenom else 'Tell me'} the name of the essence, perfume, diffuser, or accessory you would like my opinion on!"
+        )
+        return _build_empty_response(msg)
+
+    norm = normalize_text(prompt)
+    words = set(norm.split())
+    mentions_essence = bool(words & {'essence', 'essences'})
+    mentions_parfum = bool(words & {'parfum', 'parfums', 'perfume', 'perfumes', 'fragrance'})
+    mentions_diff = bool(words & {'diffuseur', 'diffuseurs', 'diffuser'})
+    mentions_acc = bool(words & {'accessoire', 'accessoires', 'accessory', 'accessories'})
+
+    pools = []
+    if mentions_essence:
+        pools.append(('essence', _build_essence_candidates()))
+    if mentions_parfum:
+        pools.append(('parfum', _build_parfum_candidates(budget_max=0)))
+    if mentions_diff or mentions_acc:
+        acc_c, diff_c = _build_accessory_and_diffuser_candidates(budget_max=0)
+        if mentions_diff:
+            pools.append(('diffuseur', diff_c))
+        if mentions_acc:
+            pools.append(('accessoire', acc_c))
+
+    if not pools:
+        acc_c, diff_c = _build_accessory_and_diffuser_candidates(budget_max=0)
+        pools = [
+            ('essence', _build_essence_candidates()),
+            ('parfum', _build_parfum_candidates(budget_max=0)),
+            ('diffuseur', diff_c),
+            ('accessoire', acc_c),
+        ]
+
+    best_kind, best_item = None, None
+    for kind, candidates in pools:
+        if not candidates:
+            continue
+        scored = _score_catalogue_candidates(target_query, candidates, {}, lexicon)
+        if scored and scored[0]['score'] > 0.25:
+            if best_item is None or scored[0]['score'] > best_item['score']:
+                best_kind, best_item = kind, scored[0]
+
+    if not best_item:
+        msg = (
+            f"{prenom + ', je' if prenom else 'Je'} n'ai pas retrouvé ce produit exact en stock dans le catalogue. Pouvez-vous vérifier son nom ?"
+            if lang == 'fr'
+            else f"{prenom + ', I' if prenom else 'I'} could not find that exact product in stock in our catalog. Could you double-check its name?"
+        )
+        return _build_empty_response(msg)
+
+    obj = best_item['obj']
+    prefix = f"{prenom}, " if prenom else ""
+
+    if best_kind == 'essence':
+        notes = _format_notes_label(obj, lang)
+        intensite = obj.intensite or ('équilibrée' if lang == 'fr' else 'balanced')
+        prix = int(round(float(obj.prix_par_ml)))
+        tenue_note = (
+            "et offre une excellente tenue grâce à sa concentration à 45 % en création sur-mesure"
+            if obj.intensite in ('forte', 'très forte')
+            else "avec un sillage élégant et agréable au quotidien"
+        )
+        if lang == 'fr':
+            msg = (
+                f"{prefix}mon avis sur l'essence {obj.nom} ({obj.get_categorie_display()}, {prix} FCFA/ml) : "
+                f"c'est une fragrance {obj.genre_cible} d'intensité {intensite} aux notes de {notes}, {tenue_note}. "
+                f"Souhaitez-vous que je vous compose un flacon avec cette essence ?"
+            )
+            if not prenom:
+                msg = msg[0].upper() + msg[1:]
+        else:
+            msg = (
+                f"{prefix}my review of {obj.nom} essence ({prix} FCFA/ml): "
+                f"it is a {obj.genre_cible} scent with {intensite} intensity featuring {notes}, ideal for custom blending at 45% concentration. "
+                f"Would you like me to create a bottle with it?"
+            )
+            if not prenom:
+                msg = msg[0].upper() + msg[1:]
+        return _build_empty_response(msg)
+
+    if best_kind == 'parfum':
+        notes = _format_notes_label(obj, lang)
+        intensite = obj.intensite or ('équilibrée' if lang == 'fr' else 'balanced')
+        prix = int(round(float(obj.prix_actuel)))
+        inspire_txt = f" (inspiré de {obj.inspire_de})" if obj.inspire_de else ""
+        if lang == 'fr':
+            msg = (
+                f"{prefix}le parfum {obj.nom}{inspire_txt} ({obj.contenance_ml} ml, {prix} FCFA) est une très belle option {obj.genre_cible} "
+                f"d'intensité {intensite}, appréciée pour ses notes de {notes}."
+            )
+            if not prenom:
+                msg = msg[0].upper() + msg[1:]
+        else:
+            msg = (
+                f"{prefix}{obj.nom} ({obj.contenance_ml} ml, {prix} FCFA) is a great {obj.genre_cible} perfume "
+                f"with {intensite} intensity and notes of {notes}."
+            )
+            if not prenom:
+                msg = msg[0].upper() + msg[1:]
+        return _build_empty_response(msg)
+
+    prix = int(round(best_item['prix']))
+    desc = (getattr(obj, 'description_courte', '') or getattr(obj, 'description', '') or '').strip()
+    desc_txt = f" : {desc[:110]}" if desc else ""
+    if lang == 'fr':
+        msg = f"{prefix}{obj.nom} ({prix} FCFA) est un article fiable et très apprécié de notre boutique{desc_txt}."
+        if not prenom:
+            msg = msg[0].upper() + msg[1:]
+    else:
+        msg = f"{prefix}{obj.nom} ({prix} FCFA) is a very popular and reliable choice in our store{desc_txt}."
+        if not prenom:
+            msg = msg[0].upper() + msg[1:]
+    return _build_empty_response(msg)
+
+
+def _apply_intent_guardrails(
+    prompt: str,
+    predicted_intent: str,
+    confidence: float,
+    constraints: dict,
+) -> str:
+    """Sécurise la décision du classifieur avec les règles métier Accessoires Exclusifs."""
+    norm = normalize_text(prompt)
+    words = set(norm.split())
+
+    # 1. Comparaison explicite prioritaire (même si le mot 'essence' ou 'parfum' est présent)
+    has_comparaison = (
+        bool(words & {'compare', 'comparer', 'comparaison', 'difference', 'versus', 'vs'})
+        or bool(re.search(r'\b(?:entre|between)\s+.+?\s+(?:et|and)\s+', norm))
+    )
+    if has_comparaison:
+        return 'comparaison'
+
+    # 1bis. Demande d'avis explicite sur un produit
+    wants_to_buy_or_create = any(
+        p in norm for p in ('je veux', 'je cherche', 'fais moi', 'compose moi', 'cree moi', 'i want', 'looking for', 'create a', 'make me')
+    ) or bool(constraints.get('budget_max_fcfa') or constraints.get('quantite_demandee_ml'))
+    has_avis_cue = (
+        any(p in norm for p in (
+            'ton avis', 'votre avis', 'quel est ton avis', 'penses tu', 'tu penses',
+            'que vaut', 'vaut le coup', 'parle moi de', 'decris moi', 'c est bien',
+            'what do you think', 'your opinion', 'tell me about', 'your review',
+        ))
+        or predicted_intent == 'avis_produit'
+    )
+    if has_avis_cue and not wants_to_buy_or_create:
+        return 'avis_produit'
+
+    # 2. Mots-clés produits forts (évite qu'un "bonjour, je veux un parfum..." soit classé en salutation)
+    has_diffuseur = bool(words & {'diffuseur', 'diffuseurs', 'ambiance', 'appartement', 'voiture', 'diffuser', 'diffusers', 'room'})
+    has_accessoire = bool(words & {'accessoire', 'accessoires', 'vaporisateur', 'vaporisateurs', 'coffret', 'coffrets', 'pochette', 'bracelet', 'bijou', 'accessory', 'accessories', 'atomizer'})
+    has_existant = (
+        any(p in norm for p in ('deja fait', 'pret a l emploi', 'prets a l emploi', 'tout fait', 'en rayon', 'existant', 'existants', 'ready made', 'ready to wear', 'already made', 'existing perfume', 'existing perfumes'))
+    )
+    has_custom_perfume_cue = bool(words & {'parfum', 'parfums', 'perfume', 'perfumes', 'fragrance', 'fragrances', 'essence', 'essences', 'flacon', 'vanille', 'vanilla', 'oud', 'musc', 'musk', 'ambre', 'amber', 'boise', 'woody', 'floral', 'frais', 'fresh', 'sucre', 'sweet', 'sauvage', 'baccarat'})
+    has_budget_or_ml = bool(constraints.get('budget_max_fcfa') or constraints.get('quantite_demandee_ml'))
+
+    if has_diffuseur and not has_custom_perfume_cue:
+        return 'diffuseur'
+    if has_accessoire and not has_custom_perfume_cue:
+        return 'accessoire'
+    if has_existant:
+        return 'parfum_existant'
+    if has_diffuseur and predicted_intent == 'diffuseur':
+        return 'diffuseur'
+    if has_accessoire and predicted_intent == 'accessoire':
+        return 'accessoire'
+
+    if predicted_intent in ('salutation', 'discussion_generale') and (has_custom_perfume_cue or has_diffuseur or has_accessoire or has_budget_or_ml):
+        if has_diffuseur:
+            return 'diffuseur'
+        if has_accessoire:
+            return 'accessoire'
+        return 'parfum_sur_mesure'
+
+    if predicted_intent == 'aide_concept' and (has_custom_perfume_cue or has_budget_or_ml) and 'comment' not in words and 'how' not in words and 'paiement' not in words and 'livraison' not in words:
+        return 'parfum_sur_mesure'
+
+    if confidence < 0.25 and (has_custom_perfume_cue or has_budget_or_ml):
+        return 'parfum_sur_mesure'
+
+    return predicted_intent
+
+
+def _enrich_query_from_context(
+    prompt: str,
+    intent: str,
+    constraints: dict,
+    history: list[dict] | None,
+    resume: str | None,
+) -> tuple[str, str, dict]:
+    """
+    Si le client affine une demande précédente ('en 30ml', 'moins cher', 'sans vanille'),
+    récupère les mots olfactifs et la catégorie de la demande précédente.
+    """
+    is_short_followup = intent == 'affinement' or (
+        len(normalize_text(prompt).split()) <= 4
+        and (constraints.get('budget_max_fcfa') or constraints.get('quantite_demandee_ml') or constraints.get('exclusions'))
+        and not any(w in normalize_text(prompt).split() for w in ('parfum', 'diffuseur', 'accessoire', 'bonjour', 'hello', 'merci'))
+    )
+    if not is_short_followup:
+        return prompt, intent, constraints
+
+    prev_texts = []
+    if history:
+        for msg in reversed(history):
+            if msg.get('role') == 'user' and msg.get('content'):
+                prev_texts.append(msg['content'])
+                if len(prev_texts) >= 2:
+                    break
+    elif resume:
+        prev_texts.append(resume)
+
+    if not prev_texts:
+        return prompt, 'parfum_sur_mesure' if intent == 'affinement' else intent, constraints
+
+    previous_combined = ' '.join(prev_texts)
+    prev_constraints = extraire_contraintes(previous_combined)
+    merged_constraints = {
+        'budget_max_fcfa': constraints['budget_max_fcfa'] or prev_constraints['budget_max_fcfa'],
+        'quantite_demandee_ml': constraints['quantite_demandee_ml'] or prev_constraints['quantite_demandee_ml'],
+        'genre': constraints['genre'] or prev_constraints['genre'],
+        'intensite': constraints['intensite'] or prev_constraints['intensite'],
+        'exclusions': list(dict.fromkeys((prev_constraints.get('exclusions') or []) + (constraints.get('exclusions') or []))),
+    }
+
+    prev_norm = normalize_text(previous_combined)
+    resolved_intent = 'parfum_sur_mesure'
+    if 'diffuseur' in prev_norm or 'diffuser' in prev_norm:
+        resolved_intent = 'diffuseur'
+    elif 'accessoire' in prev_norm or 'accessory' in prev_norm:
+        resolved_intent = 'accessoire'
+    elif any(k in prev_norm for k in ('existant', 'deja fait', 'pret a l emploi', 'ready made', 'existing')):
+        resolved_intent = 'parfum_existant'
+
+    return f"{previous_combined} {prompt}", resolved_intent, merged_constraints
+
+
+def recommander_local(
+    prompt_utilisateur: str,
+    history: list[dict] | None = None,
+    client_info: dict | None = None,
+    resume: str | None = None,
+) -> dict:
+    """
+    Point d'entrée principal du modèle local Lia.
+    Retourne exactement le dictionnaire JSON attendu par `demander_recommandation_ia`.
+    """
+    model_data = get_loaded_model()
+    clf = LiaNaiveBayesIntentClassifier.from_dict(model_data.get('classifier', {}))
+    lexicon = model_data.get('olfactory_lexicon', {})
+    faq_list = model_data.get('faq_responses', [])
+
+    lang = detecter_langue(prompt_utilisateur)
+    prenom = ((client_info or {}).get('prenom') or '').strip()
+    constraints = extraire_contraintes(prompt_utilisateur)
+
+    raw_intent, confidence, _ = clf.predict(prompt_utilisateur)
+    intent = _apply_intent_guardrails(prompt_utilisateur, raw_intent, confidence, constraints)
+
+    effective_prompt, intent, constraints = _enrich_query_from_context(
+        prompt_utilisateur, intent, constraints, history, resume
+    )
+
+    logger.info(
+        f"[LIA LOCAL] lang={lang} raw_intent={raw_intent}({confidence:.2f}) -> intent={intent}, "
+        f"constraints={constraints}"
+    )
+
+    # 1. Salutations
+    if intent == 'salutation':
+        msg = (
+            f"Bonjour{' ' + prenom if prenom else ''} ! Je suis Numba AI, votre conseillère parfumerie. Dites-moi quelles senteurs, quel budget ou quel type de produit vous recherchez."
+            if lang == 'fr'
+            else f"Hello{' ' + prenom if prenom else ''}! I am Numba AI, your fragrance advisor. Tell me which scents, budget, or product type you are looking for."
+        )
+        return _build_empty_response(msg)
+
+    # 1bis. Discussion simple / hors-vente sans recommandation produit
+    if intent == 'discussion_generale':
+        return _build_empty_response(_generer_reponse_discussion(prompt_utilisateur, lang, prenom))
+
+    # 2. Remerciements / Au revoir
+    if intent == 'remerciement':
+        msg = (
+            f"Avec grand plaisir{' ' + prenom if prenom else ''} ! Je reste à votre entière disposition si vous souhaitez découvrir d'autres fragrances."
+            if lang == 'fr'
+            else f"You are very welcome{' ' + prenom if prenom else ''}! I am always here if you would like to explore other fragrances."
+        )
+        return _build_empty_response(msg)
+
+    # 3. Questions d'aide / FAQ boutique
+    if intent == 'aide_concept':
+        faq_answer = _match_faq(prompt_utilisateur, faq_list, lang)
+        if faq_answer:
+            return _build_empty_response(
+                f"{prenom + ', ' if prenom else ''}{faq_answer[0].lower() + faq_answer[1:] if prenom else faq_answer}"
+            )
+        # Fallback concept si aucune FAQ spécifique ne matche
+        msg = (
+            "Je peux vous créer un parfum sur-mesure adapté à votre budget et vos notes préférées, ou vous proposer nos parfums prêts à l'emploi, diffuseurs et accessoires."
+            if lang == 'fr'
+            else "I can craft a bespoke perfume tailored to your budget and favorite notes, or recommend our ready-to-wear perfumes, diffusers, and accessories."
+        )
+        return _build_empty_response(msg)
+
+    # 3bis. Comparaison entre deux essences ou deux parfums
+    if intent == 'comparaison':
+        return _comparer_produits(prompt_utilisateur, lexicon, lang, prenom)
+
+    # 3ter. Avis détaillé sur un produit spécifique
+    if intent == 'avis_produit':
+        return _donner_avis_produit(prompt_utilisateur, lexicon, lang, prenom)
+
+    budget = constraints.get('budget_max_fcfa') or 0
+    wanted_ml = constraints.get('quantite_demandee_ml') or 0
+
+    # 4. Parfums existants prêts à l'emploi (explicitement demandés)
+    if intent == 'parfum_existant':
+        candidates = _build_parfum_candidates(budget_max=budget)
+        if wanted_ml > 0:
+            exact_ml = [c for c in candidates if c['contenance_ml'] == wanted_ml]
+            if exact_ml:
+                candidates = exact_ml
+        ranked = _score_catalogue_candidates(effective_prompt, candidates, constraints, lexicon)[:3]
+        if ranked:
+            noms = ', '.join(p['nom'] for p in ranked)
+            msg = (
+                f"{prenom + ', voici' if prenom else 'Voici'} nos parfums prêts à l'emploi sélectionnés pour vous : {noms}."
+                if lang == 'fr'
+                else f"{prenom + ', here' if prenom else 'Here'} are our ready-to-wear perfumes selected for you: {noms}."
+            )
+            return {
+                'message': msg,
+                'quantite_demandee_ml': wanted_ml,
+                'budget_max_fcfa': budget,
+                'flacon_id': 0,
+                'essences_pre_faites': [],
+                'ingredients_sur_mesure': [],
+                'parfums_existants_recommandes': [p['id'] for p in ranked],
+                'accessoires': [],
+                'diffuseurs': [],
+            }
+        msg = (
+            "Aucun parfum prêt à l'emploi en stock ne correspond exactement à ce budget pour le moment, souhaitez-vous que je vous compose une création sur-mesure ?"
+            if lang == 'fr'
+            else "No ready-to-wear perfume in stock currently matches this budget; would you like me to craft a custom fragrance instead?"
+        )
+        return {
+            'message': msg,
+            'quantite_demandee_ml': wanted_ml,
+            'budget_max_fcfa': budget,
+            'flacon_id': 0,
+            'essences_pre_faites': [],
+            'ingredients_sur_mesure': [],
+            'parfums_existants_recommandes': [],
+            'accessoires': [],
+            'diffuseurs': [],
+        }
+
+    # 5. Accessoires et Diffuseurs
+    if intent in ('accessoire', 'diffuseur'):
+        acc_candidates, diff_candidates = _build_accessory_and_diffuser_candidates(budget_max=budget)
+        if intent == 'diffuseur':
+            ranked_diff = _score_catalogue_candidates(effective_prompt, diff_candidates, constraints, lexicon)[:3]
+            if ranked_diff:
+                noms = ', '.join(d['nom'] for d in ranked_diff)
+                msg = (
+                    f"{prenom + ', voici' if prenom else 'Voici'} nos diffuseurs d'ambiance recommandés pour vous : {noms}."
+                    if lang == 'fr'
+                    else f"{prenom + ', here' if prenom else 'Here'} are our recommended scent diffusers for you: {noms}."
+                )
+                return {
+                    'message': msg,
+                    'quantite_demandee_ml': 0,
+                    'budget_max_fcfa': budget,
+                    'flacon_id': 0,
+                    'essences_pre_faites': [],
+                    'ingredients_sur_mesure': [],
+                    'parfums_existants_recommandes': [],
+                    'accessoires': [],
+                    'diffuseurs': [d['id'] for d in ranked_diff],
+                }
+        else:
+            ranked_acc = _score_catalogue_candidates(effective_prompt, acc_candidates, constraints, lexicon)[:3]
+            if ranked_acc:
+                noms = ', '.join(a['nom'] for a in ranked_acc)
+                msg = (
+                    f"{prenom + ', voici' if prenom else 'Voici'} les accessoires adaptés à votre demande : {noms}."
+                    if lang == 'fr'
+                    else f"{prenom + ', here' if prenom else 'Here'} are the accessories matching your request: {noms}."
+                )
+                return {
+                    'message': msg,
+                    'quantite_demandee_ml': 0,
+                    'budget_max_fcfa': budget,
+                    'flacon_id': 0,
+                    'essences_pre_faites': [],
+                    'ingredients_sur_mesure': [],
+                    'parfums_existants_recommandes': [],
+                    'accessoires': [a['id'] for a in ranked_acc],
+                    'diffuseurs': [],
+                }
+
+        msg = (
+            "Nous n'avons malheureusement aucun article disponible en stock correspondant à cette recherche pour le moment."
+            if lang == 'fr'
+            else "Unfortunately, we have no available item in stock matching this request right now."
+        )
+        return {
+            'message': msg,
+            'quantite_demandee_ml': 0,
+            'budget_max_fcfa': budget,
+            'flacon_id': 0,
+            'essences_pre_faites': [],
+            'ingredients_sur_mesure': [],
+            'parfums_existants_recommandes': [],
+            'accessoires': [],
+            'diffuseurs': [],
+        }
+
+    # 6. Par défaut (parfum_sur_mesure, cadeau_decouverte, affinement) :
+    #    Création sur-mesure prioritaire selon la règle métier Accessoires Exclusifs
+    return _compose_custom_perfume(
+        prompt=effective_prompt,
+        constraints=constraints,
+        lexicon=lexicon,
+        lang=lang,
+        prenom=prenom,
+    )
+
+
+def generer_resume_local(messages_recents: list[dict], resume_existant: str = '') -> str:
+    """Génère un résumé factuel structuré localement sans appel API externe."""
+    if not messages_recents:
+        return resume_existant or ''
+
+    user_msgs = [m['content'].strip() for m in messages_recents if m.get('role') == 'user' and m.get('content')]
+    assistant_msgs = [m['content'].strip() for m in messages_recents if m.get('role') == 'assistant' and m.get('content')]
+
+    combined_user = ' '.join(user_msgs[-4:])
+    constraints = extraire_contraintes(combined_user)
+
+    parts = []
+    if user_msgs:
+        parts.append(f"Demandes récentes du client : {' | '.join(user_msgs[-3:])[:250]}")
+    pref_bits = []
+    if constraints.get('genre'):
+        pref_bits.append(f"genre {constraints['genre']}")
+    if constraints.get('intensite'):
+        pref_bits.append(f"intensité {constraints['intensite']}")
+    if constraints.get('quantite_demandee_ml'):
+        pref_bits.append(f"contenance {constraints['quantite_demandee_ml']} ml")
+    if constraints.get('budget_max_fcfa'):
+        pref_bits.append(f"budget max {constraints['budget_max_fcfa']} FCFA")
+    if pref_bits:
+        parts.append(f"Préférences détectées : {', '.join(pref_bits)}")
+    if assistant_msgs:
+        parts.append(f"Dernière recommandation : {assistant_msgs[-1][:200]}")
+
+    return '. '.join(parts) if parts else (resume_existant or '')

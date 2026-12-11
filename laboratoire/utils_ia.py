@@ -216,10 +216,33 @@ def tool_rechercher_parfums(notes=None, budget_max=None, contenance_ml=None, **k
             pass
 
     if not queryset.exists():
-        print(f"[TOOL FALLBACK] tool_rechercher_parfums: Aucun parfum avec filtres. Fallback sur parfums actifs.", flush=True)
-        queryset = base_qs.order_by('?')
+        print(f"[TOOL FALLBACK] tool_rechercher_parfums: Aucun parfum avec icontains strict. Recherche olfactive intelligente...", flush=True)
+        try:
+            from laboratoire.lia_local_model import (
+                _build_parfum_candidates,
+                _score_catalogue_candidates,
+                extraire_contraintes,
+                get_loaded_model,
+            )
+            lexicon = get_loaded_model().get('olfactory_lexicon', {})
+            constraints = extraire_contraintes(str(notes or ''))
+            if budget_max is not None:
+                constraints['budget_max_fcfa'] = int(float(budget_max))
+            scored = _score_catalogue_candidates(
+                str(notes or ''),
+                _build_parfum_candidates(budget_max=constraints.get('budget_max_fcfa') or 0),
+                constraints,
+                lexicon,
+            )
+            if contenance_ml is not None:
+                exact_ml = [s for s in scored if s['contenance_ml'] == int(contenance_ml)]
+                if exact_ml:
+                    scored = exact_ml
+            queryset = [s['obj'] for s in scored[:8]]
+        except Exception:
+            queryset = base_qs.order_by('?')
     elif not has_filter:
-        queryset = queryset.order_by('?')
+        queryset = queryset.order_by('-est_bestseller', '-est_hotseller', 'id')
 
     results = []
     for p in queryset[:8]:
@@ -272,10 +295,31 @@ def tool_rechercher_essences_et_ingredients(recherche=None, categorie=None, **kw
         essences_qs = essences_qs.filter(categorie__icontains=categorie)
 
     if not essences_qs.exists():
-        print(f"[TOOL FALLBACK] tool_rechercher_essences_et_ingredients: Aucune essence avec filtres. Fallback sur toutes les essences dispo.", flush=True)
-        essences_qs = base_essences_qs.order_by('?')
+        print(f"[TOOL FALLBACK] tool_rechercher_essences_et_ingredients: Aucune essence avec icontains strict. Recherche olfactive intelligente...", flush=True)
+        try:
+            from laboratoire.lia_local_model import (
+                _build_essence_candidates,
+                _score_catalogue_candidates,
+                extraire_contraintes,
+                get_loaded_model,
+            )
+            lexicon = get_loaded_model().get('olfactory_lexicon', {})
+            constraints = extraire_contraintes(str(recherche or ''))
+            scored = _score_catalogue_candidates(
+                str(recherche or ''),
+                _build_essence_candidates(),
+                constraints,
+                lexicon,
+            )
+            if categorie:
+                cat_scored = [s for s in scored if categorie.lower() in (s['obj'].categorie or '').lower()]
+                if cat_scored:
+                    scored = cat_scored
+            essences_qs = [s['obj'] for s in scored[:8]]
+        except Exception:
+            essences_qs = base_essences_qs.order_by('?')
     elif not has_filter:
-        essences_qs = essences_qs.order_by('?')
+        essences_qs = essences_qs.order_by('nom')
 
     if not ingredients_qs.exists():
         ingredients_qs = base_ingredients_qs.order_by('?')
@@ -610,6 +654,10 @@ def generer_resume_conversation(messages_recents, resume_existant=''):
     )
 
     try:
+        if provider == 'local':
+            from laboratoire.lia_local_model import generer_resume_local
+            return generer_resume_local(messages_recents, resume_existant=resume_existant)
+
         if provider == 'ollama':
             ollama_url = os.environ.get('OLLAMA_URL', getattr(settings, 'OLLAMA_URL', 'http://127.0.0.1:11434')).rstrip('/')
             model_name = os.environ.get('OLLAMA_MODEL', getattr(settings, 'OLLAMA_MODEL', 'qwen2.5:3b'))
@@ -742,8 +790,12 @@ def generer_resume_conversation(messages_recents, resume_existant=''):
             return nouveau_resume if nouveau_resume else resume_existant
 
     except Exception as e:
-        print(f"[RESUME IA] Erreur lors de la génération du résumé (non bloquant): {str(e)}", flush=True)
-        return resume_existant  # On garde l'ancien résumé en cas d'erreur
+        print(f"[RESUME IA] Erreur lors de la génération du résumé (fallback local): {str(e)}", flush=True)
+        try:
+            from laboratoire.lia_local_model import generer_resume_local
+            return generer_resume_local(messages_recents, resume_existant=resume_existant)
+        except Exception:
+            return resume_existant  # On garde l'ancien résumé en cas d'erreur
 
 
 def _generate_gemini_with_fallback(client, contents, config, requested_model=None):
@@ -1169,6 +1221,14 @@ def _extraire_budget_prompt(prompt_utilisateur):
     if not isinstance(prompt_utilisateur, str):
         return 0
 
+    try:
+        from laboratoire.lia_local_model import extraire_contraintes
+        budget = extraire_contraintes(prompt_utilisateur).get('budget_max_fcfa', 0)
+        if budget > 0:
+            return float(budget)
+    except Exception:
+        pass
+
     prompt = prompt_utilisateur.lower().replace(" ", "")
     motifs = (
         r'(\d+)fcfa',
@@ -1444,7 +1504,18 @@ Tu DOIS obligatoirement renvoyer ta réponse finale sous la forme d'un objet JSO
 }}
 """
 
+    def _appel_provider_local(prompt_arg, _system_arg=None):
+        from laboratoire.lia_local_model import recommander_local
+        res_local = recommander_local(
+            prompt_arg,
+            history=history,
+            client_info=client_info,
+            resume=resume,
+        )
+        return json.dumps(res_local, ensure_ascii=False)
+
     providers_map = {
+        'local': _appel_provider_local,
         'groq': _appel_provider_groq,
         'gemini': _appel_provider_gemini,
         'huggingface': _appel_provider_huggingface,
@@ -1456,8 +1527,11 @@ Tu DOIS obligatoirement renvoyer ta réponse finale sous la forme d'un objet JSO
     if primary_provider == 'hf':
         primary_provider = 'huggingface'
 
+    disable_local_fallback = os.environ.get('LIA_DISABLE_LOCAL_FALLBACK', 'false').lower() in ('1', 'true', 'yes')
+
     # Ne pas appeler un provider dont les identifiants sont absents.
     provider_configured = {
+        'local': True,
         'groq': bool(os.environ.get('GROQ_API_KEY') or getattr(settings, 'GROQ_API_KEY', None)),
         'gemini': bool(os.environ.get('GEMINI_API_KEY') or getattr(settings, 'GEMINI_API_KEY', None)),
         'huggingface': bool(
@@ -1477,7 +1551,9 @@ Tu DOIS obligatoirement renvoyer ta réponse finale sous la forme d'un objet JSO
     if 'hf' in default_order:
         default_order = ['huggingface' if prov == 'hf' else prov for prov in default_order]
     if not default_order:
-        default_order = ['groq', 'gemini', 'huggingface', 'ollama']
+        default_order = ['groq', 'gemini', 'huggingface', 'ollama', 'local']
+    elif not disable_local_fallback and 'local' not in default_order:
+        default_order.append('local')
 
     providers_chain = []
     if primary_provider in providers_map:
@@ -1490,6 +1566,8 @@ Tu DOIS obligatoirement renvoyer ta réponse finale sous la forme d'un objet JSO
             providers_chain.append(prov)
 
     providers_chain = [prov for prov in providers_chain if provider_configured.get(prov, False)]
+    if disable_local_fallback and primary_provider != 'local':
+        providers_chain = [prov for prov in providers_chain if prov != 'local']
 
     reponse_texte = None
     dernieres_erreurs = []
@@ -1523,7 +1601,7 @@ Tu DOIS obligatoirement renvoyer ta réponse finale sous la forme d'un objet JSO
     parsed = _extract_json_from_text(reponse_texte)
 
     # Fallback de réparation si la réponse Ollama n'était pas un JSON valide au premier essai
-    if parsed is None and provider == 'ollama':
+    if parsed is None and primary_provider == 'ollama':
         print(f"[IA-RECOMMANDATION] Tentative de reparation JSON avec Ollama...", flush=True)
         try:
             ollama_url = os.environ.get('OLLAMA_URL', getattr(settings, 'OLLAMA_URL', 'http://127.0.0.1:11434')).rstrip('/')
@@ -1548,6 +1626,15 @@ Tu DOIS obligatoirement renvoyer ta réponse finale sous la forme d'un objet JSO
                 parsed = _extract_json_from_text(repair_text)
         except Exception as e:
             print(f"[IA-RECOMMANDATION] Échec de la réparation JSON: {e}", flush=True)
+
+    # Filet de sécurité local si un provider externe a renvoyé un JSON invalide
+    if parsed is None and not disable_local_fallback:
+        print(f"[IA-RECOMMANDATION] JSON externe invalide, bascule sur le modèle local...", flush=True)
+        try:
+            parsed = json.loads(_appel_provider_local(prompt_utilisateur))
+        except Exception:
+            parsed = None
+
     if parsed is None:
         print(f"[IA-RECOMMANDATION] ERREUR: Impossible d'extraire le JSON de la reponse: {reponse_texte}", flush=True)
         return {
