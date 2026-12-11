@@ -14,6 +14,7 @@ Conçu pour tourner sans GPU ni appel API externe sur un VPS standard (< 50 Mo R
 from __future__ import annotations
 
 import json
+import itertools
 import logging
 import math
 import os
@@ -101,6 +102,8 @@ def normalize_text(text: str) -> str:
         .replace('toutfaits', 'tout fait')
         .replace('toutfait', 'tout fait')
     )
+    cleaned = re.sub(r'\b(prets?)\s+aq\b', r'\1 a', cleaned)
+    cleaned = re.sub(r'\b(prets?)\s+a\s+lemploi\b', r'\1 a l emploi', cleaned)
     cleaned = re.sub(r"['’`]", ' ', cleaned)
     cleaned = re.sub(r'[^a-z0-9\s]+', ' ', cleaned)
     cleaned = re.sub(r'\s+', ' ', cleaned).strip()
@@ -298,28 +301,54 @@ def extraire_contraintes(prompt: str) -> dict:
     exclusions = []
     for match in re.findall(r'(?:sans|pas de|pas trop|eviter|without|no)\s+([a-z0-9]+(?:\s+[a-z0-9]+)?)', norm):
         for tok in tokenize(match, remove_stopwords=True):
+            if tok in {'budget', 'limit', 'limite', 'illimite', 'fcfa', 'xaf'}:
+                continue
             if tok not in exclusions:
                 exclusions.append(tok)
 
-    low_budget = any(
-        p in norm
-        for p in (
-            'pas un grand budget', 'petit budget', 'budget limite', 'budget serre',
-            'pas cher', 'moins cher', 'le moins cher', 'economique', 'abordable',
-            'small budget', 'low budget', 'tight budget', 'cheapest', 'affordable',
-        )
-    )
     reset_budget = any(
         p in norm
         for p in (
-            'peu importe le budget', 'pas de limite de budget', 'sans limite de budget',
-            'budget illimite', 'no budget limit', 'any budget',
+            'peu importe le budget', 'pas de limite de budget', 'pas de budget limite',
+            'sans limite de budget', 'sans budget limite', 'aucune limite',
+            'aucun budget limite', 'budget sans limite', 'budget illimite',
+            'no budget limit', 'any budget',
+        )
+    )
+    low_budget = not reset_budget and any(
+        p in norm
+        for p in (
+            'pas un grand budget', 'petit budget', 'budget limite', 'budget serre',
+            'budget bas', 'pas cher', 'moins cher', 'le moins cher',
+            'le moins couteux', 'economique', 'abordable',
+            'small budget', 'low budget', 'tight budget', 'cheapest', 'affordable',
+        )
+    )
+    premium_cue = any(
+        phrase in norm
+        for phrase in (
+            'plus cher', 'le plus cher', 'plus couteux', 'le plus couteux',
+            'haut de gamme', 'premium', 'most expensive', 'high end',
+        )
+    )
+    price_limit_cue = bool(
+        re.search(
+            r'\b(?:prix|price)\s+(?:maximum|maximal|max|limite)\b'
+            r'|\b(?:maximum|maximal|max)\s+(?:prix|price)\b',
+            norm,
         )
     )
     budget_non_precise = bool(
-        re.search(r'\bbudget\b|\bbudgets\b', norm)
+        (re.search(r'\bbudget\b|\bbudgets\b', norm) or price_limit_cue)
         and not budget_max_fcfa
         and not reset_budget
+    )
+    wants_largest_flacon = any(
+        phrase in norm
+        for phrase in (
+            'plus gros', 'plus grand', 'plus grande contenance',
+            'plus volumineux', 'biggest', 'largest',
+        )
     )
 
     return {
@@ -331,6 +360,10 @@ def extraire_contraintes(prompt: str) -> dict:
         'low_budget': low_budget,
         'budget_non_precise': budget_non_precise,
         'reset_budget': reset_budget,
+        'prefer_largest_flacon': wants_largest_flacon,
+        'prefer_expensive_essences': not low_budget and (
+            reset_budget or wants_largest_flacon or premium_cue
+        ),
     }
 
 
@@ -1076,7 +1109,12 @@ def _build_accessory_and_diffuser_candidates(budget_max: int = 0) -> tuple[list[
     return acc_candidates, diff_candidates
 
 
-def _select_best_flacon(quantite_demandee_ml: int = 0, budget_max: int = 0, low_budget: bool = False):
+def _select_best_flacon(
+    quantite_demandee_ml: int = 0,
+    budget_max: int = 0,
+    low_budget: bool = False,
+    prefer_largest: bool = False,
+):
     from catalogue.models import Flacon
 
     flacons = list(Flacon.objects.filter(actif=True))
@@ -1091,14 +1129,99 @@ def _select_best_flacon(quantite_demandee_ml: int = 0, budget_max: int = 0, low_
         pool.sort(key=lambda f: (abs(f.contenance_ml - quantite_demandee_ml), f.contenance_ml))
         return pool[0]
 
+    if prefer_largest:
+        pool.sort(key=lambda f: (-f.contenance_ml, float(f.prix_unitaire)))
+        return pool[0]
+
     # Petit budget : choisir le flacon le plus accessible (moins cher / plus petite contenance)
     if low_budget or (0 < budget_max < 15000):
         pool.sort(key=lambda f: (float(f.prix_unitaire), f.contenance_ml))
         return pool[0]
 
-    # Sinon privilégier 50ml, puis 30ml, puis 100ml
+    # Sinon privilégier la contenance la plus proche de 50 ml.
     pool.sort(key=lambda f: (abs(f.contenance_ml - 50), float(f.prix_unitaire)))
     return pool[0]
+
+
+def _select_essence_blend(
+    candidates: list[dict],
+    required_ml: float,
+    budget_max: float = 0,
+    prefer_expensive: bool = False,
+    prefer_cheap: bool = False,
+) -> tuple[list[dict], float] | None:
+    if not candidates or required_ml <= 0:
+        return None
+
+    best_score = candidates[0]['score']
+    relevant = [
+        candidate for candidate in candidates
+        if best_score <= 0.3 or candidate['score'] >= best_score * 0.2
+    ]
+    by_relevance = relevant[:8]
+    by_price = sorted(
+        relevant,
+        key=lambda item: (
+            -item['prix_par_ml'] if prefer_expensive else item['prix_par_ml'],
+            -item['score'],
+        ),
+    )[:4]
+    pool_by_id = {candidate['id']: candidate for candidate in (*by_relevance, *by_price)}
+    pool = list(pool_by_id.values())
+
+    best_choice = None
+    best_key = None
+    ratios_by_size = {
+        1: (1.0,),
+        2: (0.6, 0.4),
+        3: (0.5, 0.3, 0.2),
+    }
+    for size, ratios in ratios_by_size.items():
+        for blend in itertools.permutations(pool, size):
+            quantities = [round(required_ml * ratio, 2) for ratio in ratios[:-1]]
+            quantities.append(round(required_ml - sum(quantities), 2))
+            if any(candidate['stock_ml'] < amount for candidate, amount in zip(blend, quantities)):
+                continue
+
+            total_cost = sum(
+                candidate['prix_par_ml'] * amount
+                for candidate, amount in zip(blend, quantities)
+            )
+            if budget_max > 0 and total_cost > budget_max:
+                continue
+
+            average_score = sum(
+                candidate['score'] * ratio
+                for candidate, ratio in zip(blend, ratios)
+            )
+            average_price = sum(
+                candidate['prix_par_ml'] * ratio
+                for candidate, ratio in zip(blend, ratios)
+            )
+            if prefer_cheap:
+                key = (average_price, -average_score, total_cost)
+            elif budget_max > 0 and not prefer_expensive:
+                key = (total_cost, -average_score, size)
+            elif prefer_expensive:
+                key = (-average_price, -average_score, total_cost)
+            else:
+                key = (-average_score, total_cost, -size)
+
+            if best_key is None or key < best_key:
+                best_key = key
+                best_choice = (
+                    [
+                        {
+                            'id': candidate['id'],
+                            'quantite_ml': amount,
+                            'meta': candidate,
+                        }
+                        for candidate, amount in zip(blend, quantities)
+                    ],
+                    total_cost,
+                )
+
+    return best_choice
 
 
 def _compose_custom_perfume(
@@ -1112,20 +1235,69 @@ def _compose_custom_perfume(
     Sélectionne le meilleur flacon et un accord de 1 à 3 essences en stock suffisant,
     puis applique la règle des 45 % et le contrôle budgétaire.
     """
+    from catalogue.models import Flacon
     from laboratoire.utils_ia import ajuster_composition_45_percent, verifier_budget_reponse
 
     budget = constraints.get('budget_max_fcfa') or 0
     wanted_ml = constraints.get('quantite_demandee_ml') or 0
     low_budget = bool(constraints.get('low_budget'))
+    prefer_largest = bool(constraints.get('prefer_largest_flacon'))
+    prefer_expensive = bool(constraints.get('prefer_expensive_essences')) and not low_budget
 
-    flacon = _select_best_flacon(quantite_demandee_ml=wanted_ml, budget_max=budget, low_budget=low_budget)
+    flacon = _select_best_flacon(
+        quantite_demandee_ml=wanted_ml,
+        budget_max=budget,
+        low_budget=low_budget,
+        prefer_largest=prefer_largest,
+    )
     essence_candidates = _build_essence_candidates()
     ranked_essences = _score_catalogue_candidates(prompt, essence_candidates, constraints, lexicon)
-    if (low_budget or (0 < budget < 15000)) and ranked_essences:
-        max_sc = ranked_essences[0]['score']
-        if max_sc <= 0.5:
-            # Pas de note précise exigée : favoriser les essences abordables
-            ranked_essences.sort(key=lambda e: (e['prix_par_ml'], -e['score']))
+    budget_choice = None
+    if budget > 0 and ranked_essences:
+        available_flacons = list(Flacon.objects.filter(actif=True))
+        in_stock_flacons = [f for f in available_flacons if (f.stock_quantite or 0) > 0]
+        if in_stock_flacons:
+            available_flacons = in_stock_flacons
+        if (prefer_largest or low_budget) and not wanted_ml:
+            available_flacons.sort(key=lambda f: (-f.contenance_ml, float(f.prix_unitaire)))
+        elif wanted_ml:
+            available_flacons.sort(
+                key=lambda f: (abs(f.contenance_ml - wanted_ml), f.contenance_ml)
+            )
+        else:
+            available_flacons.sort(
+                key=lambda f: (abs(f.contenance_ml - 50), float(f.prix_unitaire))
+            )
+
+        for candidate_flacon in available_flacons:
+            required_ml = round(float(candidate_flacon.contenance_ml) * 0.45, 2)
+            essence_budget = budget - float(candidate_flacon.prix_unitaire)
+            if essence_budget <= 0:
+                continue
+            blend_choice = _select_essence_blend(
+                ranked_essences,
+                required_ml,
+                budget_max=essence_budget,
+                prefer_expensive=prefer_expensive,
+                prefer_cheap=low_budget,
+            )
+            if blend_choice:
+                budget_choice = (candidate_flacon, blend_choice[0], required_ml)
+                break
+
+    if budget_choice:
+        flacon, chosen, required_ml = budget_choice
+    else:
+        chosen = []
+        if flacon and ranked_essences and budget <= 0:
+            blend_choice = _select_essence_blend(
+                ranked_essences,
+                round(float(flacon.contenance_ml) * 0.45, 2),
+                prefer_expensive=prefer_expensive,
+                prefer_cheap=low_budget,
+            )
+            if blend_choice:
+                chosen = blend_choice[0]
 
     if not flacon or not ranked_essences:
         # Repli intelligent sur les parfums prêts à l'emploi en stock
@@ -1181,8 +1353,7 @@ def _compose_custom_perfume(
         if len(compatibles) >= 3:
             break
 
-    chosen = []
-    if len(compatibles) >= 3 and compatibles[0]['stock_ml'] >= volume_45 * 0.50:
+    if not chosen and len(compatibles) >= 3 and compatibles[0]['stock_ml'] >= volume_45 * 0.50:
         weights_ratio = [0.50, 0.30, 0.20]
         candidate_slice = compatibles[:3]
         if all(c['stock_ml'] >= volume_45 * r for c, r in zip(candidate_slice, weights_ratio)):
@@ -1692,11 +1863,21 @@ def _apply_intent_guardrails(
             'sur mesure', 'personnalis', 'parfum perso', 'parfum person',
             'creation sur mesure', 'creer un parfum', 'creer mon parfum',
             'composer un parfum', 'compose moi', 'cree moi', 'fais moi un parfum',
-            'custom', 'bespoke',
+            'custom', 'bespoke', 'plus gros', 'plus grand', 'plus grande',
+            'plus grande contenance',
+            'biggest', 'largest',
         ))
     )
     has_custom_perfume_cue = bool(words & {'parfum', 'parfums', 'perfume', 'perfumes', 'fragrance', 'fragrances', 'essence', 'essences', 'flacon', 'vanille', 'vanilla', 'oud', 'musc', 'musk', 'ambre', 'amber', 'boise', 'woody', 'floral', 'frais', 'fresh', 'sucre', 'sweet', 'sauvage', 'baccarat', 'sent', 'senteur', 'senteurs', 'scent', 'scents', 'odeur', 'notes'})
-    has_budget_or_ml = bool(constraints.get('budget_max_fcfa') or constraints.get('quantite_demandee_ml') or constraints.get('low_budget') or constraints.get('budget_non_precise'))
+    has_budget_or_ml = bool(
+        constraints.get('budget_max_fcfa')
+        or constraints.get('quantite_demandee_ml')
+        or constraints.get('low_budget')
+        or constraints.get('budget_non_precise')
+        or constraints.get('reset_budget')
+        or constraints.get('prefer_largest_flacon')
+        or constraints.get('prefer_expensive_essences')
+    )
     has_discovery_cue = any(
         p in norm for p in (
             'propose moi', 'suggere', 'idee cadeau', 'cadeau', 'offrir', 'surprise',
@@ -2098,9 +2279,77 @@ def _enrich_query_from_context(
         '?' in (last_assistant_raw or '')
         or any(p in last_assistant_norm for p in ('souhaitez vous', 'voulez vous', 'would you like', 'shall i', 'do you want'))
     )
+    assistant_asked_budget = any(
+        phrase in last_assistant_norm
+        for phrase in ('budget maximal', 'budget maximum', 'maximum budget', 'max budget')
+    )
+    wants_largest_option = any(
+        phrase in norm
+        for phrase in (
+            'plus gros', 'plus grand', 'plus grande contenance',
+            'plus volumineux', 'biggest', 'largest',
+        )
+    )
 
     # 1. Confirmation d'une proposition précédente de Numba AI ("vas y voir", "oui", "ok", etc.)
     confirmed_proposal = False
+    if assistant_asked_budget and wants_largest_option:
+        constraints['prefer_largest_flacon'] = True
+        constraints['prefer_expensive_essences'] = True
+        previous_budget = any(
+            extraire_contraintes(previous_text).get('budget_max_fcfa')
+            for previous_text in prev_user_texts
+        )
+        if not constraints.get('budget_max_fcfa') and not previous_budget:
+            constraints['reset_budget'] = True
+            constraints['budget_non_precise'] = False
+
+    if (
+        assistant_asked_budget
+        and constraints.get('prefer_expensive_essences')
+        and not constraints.get('budget_max_fcfa')
+    ):
+        previous_budget = any(
+            extraire_contraintes(previous_text).get('budget_max_fcfa')
+            for previous_text in prev_user_texts
+        )
+        if not previous_budget:
+            constraints['reset_budget'] = True
+            constraints['budget_non_precise'] = False
+
+    if assistant_asked_budget and re.fullmatch(r'\s*\d{3,}\s*', prompt or ''):
+        constraints = {
+            **constraints,
+            'budget_max_fcfa': int((prompt or '').strip()),
+            'budget_non_precise': False,
+            'reset_budget': False,
+        }
+
+    budget_answer = assistant_asked_budget and bool(
+        constraints.get('budget_max_fcfa') or constraints.get('reset_budget')
+    )
+    if budget_answer:
+        previous_request = normalize_text(' '.join(prev_user_texts))
+        if any(word in previous_request.split() for word in ('diffuseur', 'diffuseurs', 'diffuser')):
+            intent = 'diffuseur'
+        elif any(word in previous_request.split() for word in ('accessoire', 'accessoires', 'vaporisateur')):
+            intent = 'accessoire'
+        elif any(
+            phrase in previous_request
+            for phrase in ('deja fait', 'pret a l emploi', 'parfum existant', 'ready made')
+        ):
+            intent = 'parfum_existant'
+        else:
+            intent = 'parfum_sur_mesure'
+        if constraints.get('reset_budget'):
+            constraints['budget_non_precise'] = False
+            constraints['low_budget'] = False
+            constraints['prefer_expensive_essences'] = True
+        if wants_largest_option:
+            constraints['prefer_largest_flacon'] = True
+            constraints['prefer_expensive_essences'] = True
+        confirmed_proposal = True
+
     if is_affirmative and last_assistant_norm and assistant_asked_proposal:
         if any(p in last_assistant_norm for p in ('creation sur mesure', 'sur mesure', 'composer une creation', 'flacon avec cette essence', 'custom fragrance', 'bespoke', 'create a bottle')):
             intent = 'parfum_sur_mesure'
@@ -2144,6 +2393,8 @@ def _enrich_query_from_context(
     # Fusionner les contraintes persistantes depuis les messages précédents (du plus récent au plus ancien)
     merged_budget = constraints.get('budget_max_fcfa') or 0
     merged_budget_non_precise = bool(constraints.get('budget_non_precise'))
+    merged_prefer_largest = bool(constraints.get('prefer_largest_flacon'))
+    merged_prefer_expensive = bool(constraints.get('prefer_expensive_essences'))
     merged_ml = constraints.get('quantite_demandee_ml') or 0
     merged_genre = constraints.get('genre')
     merged_intensite = constraints.get('intensite')
@@ -2177,36 +2428,43 @@ def _enrich_query_from_context(
         merged_budget = 0
         merged_budget_non_precise = False
         merged_low_budget = False
-    else:
-        for prev_txt in prev_user_texts:
-            prev_topic = _detect_topic_kind(prev_txt)
-            # Arrêter la propagation du contexte si l'utilisateur a changé de sujet ou salué entre deux demandes
-            if prev_topic == 'break':
-                break
-            if current_topic != 'neutral' and prev_topic not in ('neutral', current_topic):
-                break
-            relevant_prev_texts.append(prev_txt)
-            pc = extraire_contraintes(prev_txt)
+
+    for prev_txt in prev_user_texts:
+        prev_topic = _detect_topic_kind(prev_txt)
+        # Arrêter la propagation du contexte si l'utilisateur a changé de sujet ou salué entre deux demandes
+        if prev_topic == 'break':
+            break
+        if current_topic != 'neutral' and prev_topic not in ('neutral', current_topic):
+            break
+        relevant_prev_texts.append(prev_txt)
+        pc = extraire_contraintes(prev_txt)
+        if not constraints.get('quantite_demandee_ml'):
+            merged_prefer_largest = merged_prefer_largest or bool(pc.get('prefer_largest_flacon'))
+        if not constraints.get('low_budget'):
+            merged_prefer_expensive = merged_prefer_expensive or bool(pc.get('prefer_expensive_essences'))
+        if not constraints.get('reset_budget') and not budget_answer:
             if pc.get('budget_max_fcfa'):
                 merged_budget = pc['budget_max_fcfa']
                 merged_budget_non_precise = False
             elif pc.get('budget_non_precise'):
                 merged_budget_non_precise = True
-            if not merged_ml and pc.get('quantite_demandee_ml'):
-                merged_ml = pc['quantite_demandee_ml']
-            if not merged_genre and pc.get('genre'):
-                merged_genre = pc['genre']
-            if not merged_intensite and pc.get('intensite'):
-                merged_intensite = pc['intensite']
             if not merged_low_budget and pc.get('low_budget'):
                 merged_low_budget = True
-            for ex in pc.get('exclusions') or []:
-                if ex not in merged_exclusions:
-                    merged_exclusions.append(ex)
+        if not merged_ml and pc.get('quantite_demandee_ml'):
+            merged_ml = pc['quantite_demandee_ml']
+        if not merged_genre and pc.get('genre'):
+            merged_genre = pc['genre']
+        if not merged_intensite and pc.get('intensite'):
+            merged_intensite = pc['intensite']
+        for ex in pc.get('exclusions') or []:
+            if ex not in merged_exclusions:
+                merged_exclusions.append(ex)
 
     merged_constraints = {
         'budget_max_fcfa': merged_budget,
         'budget_non_precise': merged_budget_non_precise,
+        'prefer_largest_flacon': merged_prefer_largest,
+        'prefer_expensive_essences': merged_prefer_expensive,
         'quantite_demandee_ml': merged_ml,
         'genre': merged_genre,
         'intensite': merged_intensite,
@@ -2265,6 +2523,21 @@ def recommander_local(
         prompt_utilisateur, intent, constraints, history, resume
     )
 
+    normalized_prompt = normalize_text(prompt_utilisateur)
+    if (
+        not history
+        and not resume
+        and re.fullmatch(r'\d+(?:\s+\d+)*(?:\s*(?:fcfa|xaf|francs?))?', normalized_prompt)
+    ):
+        msg = (
+            f"Je vois le montant « {prompt_utilisateur.strip()} ». Est-ce votre budget maximal en FCFA, "
+            "et cherchez-vous un parfum prêt à l'emploi, une création sur mesure ou autre chose ?"
+            if lang == 'fr'
+            else f"I see the amount “{prompt_utilisateur.strip()}”. Is this your maximum budget in FCFA, "
+            "and are you looking for a ready-made perfume, a custom creation, or something else?"
+        )
+        return _build_empty_response(msg)
+
     if constraints.get('budget_non_precise'):
         msg = (
             f"Quel est votre budget maximal en FCFA{' ' + prenom if prenom else ''} ?"
@@ -2289,6 +2562,27 @@ def recommander_local(
 
     # 1bis. Discussion simple / hors-vente sans recommandation produit
     if intent == 'discussion_generale':
+        feature_set = extract_features(prompt_utilisateur)
+        known_feature_ratio = (
+            sum(1 for feature in feature_set if feature in clf.idf) / len(feature_set)
+            if feature_set else 0.0
+        )
+        known_request_words = {
+            'parfum', 'parfums', 'perfume', 'fragrance', 'essence', 'flacon',
+            'diffuseur', 'diffuseurs', 'accessoire', 'vaporisateur', 'budget',
+            'acheter', 'commander', 'recommander', 'senteur', 'senteurs',
+        }
+        if (
+            len(normalize_text(prompt_utilisateur).split()) >= 2
+            and known_feature_ratio < 0.45
+            and not (set(normalize_text(prompt_utilisateur).split()) & known_request_words)
+        ):
+            msg = (
+                "Je ne suis pas sûr d'avoir compris votre demande. Cherchez-vous un parfum sur mesure, un parfum prêt à l'emploi, un diffuseur ou autre chose ?"
+                if lang == 'fr'
+                else "I am not sure I understood. Are you looking for a custom perfume, a ready-made perfume, a diffuser, or something else?"
+            )
+            return _build_empty_response(msg)
         return _build_empty_response(_generer_reponse_discussion(prompt_utilisateur, lang, prenom))
 
     # 2. Remerciements / Au revoir

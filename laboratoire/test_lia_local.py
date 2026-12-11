@@ -176,11 +176,93 @@ class LiaLocalModelTests(TestCase):
         self.assertEqual(c_missing['budget_max_fcfa'], 0)
         self.assertTrue(c_missing['budget_non_precise'])
 
+        c_unlimited = extraire_contraintes("je nai pas de budget limite")
+        self.assertTrue(c_unlimited['reset_budget'])
+        self.assertFalse(c_unlimited['low_budget'])
+        self.assertFalse(c_unlimited['budget_non_precise'])
+        self.assertEqual(c_unlimited['exclusions'], [])
+
+        c_unlimited_short = extraire_contraintes("aucune limite")
+        self.assertTrue(c_unlimited_short['reset_budget'])
+
     def test_missing_budget_amount_asks_for_budget(self):
         res = recommander_local("avec un budget maximal")
         self.assertIn('budget maximal', res['message'].lower())
         self.assertIn('fcfa', res['message'].lower())
         self.assertEqual(res['budget_max_fcfa'], 0)
+
+    def test_price_maximum_without_amount_asks_for_budget(self):
+        res = recommander_local("prix maximum")
+        self.assertIn('budget maximal', res['message'].lower())
+        self.assertIn('fcfa', res['message'].lower())
+        self.assertEqual(res['budget_max_fcfa'], 0)
+        self.assertEqual(res['flacon_id'], 0)
+
+    def test_numeric_answer_to_budget_question_is_applied(self):
+        history = [
+            {'role': 'user', 'content': 'prix maximum'},
+            {'role': 'assistant', 'content': 'Quel est votre budget maximal en FCFA ?'},
+        ]
+        res = recommander_local('200000', history=history)
+        self.assertEqual(res['budget_max_fcfa'], 200000)
+        self.assertGreater(res['flacon_id'], 0)
+        self.assertTrue(res['essences_pre_faites'])
+        self.assertNotIn('budget maximal', res['message'].lower())
+
+    def test_isolated_numeric_message_asks_for_context(self):
+        res = recommander_local('200000')
+        self.assertIn('budget maximal', res['message'].lower())
+        self.assertIn("prêt à l'emploi", res['message'].lower())
+        self.assertEqual(res['flacon_id'], 0)
+        self.assertEqual(res['essences_pre_faites'], [])
+
+    def test_typo_ready_made_request_returns_existing_perfume(self):
+        res = recommander_local("un parfum pret aq lemploi")
+        self.assertEqual(res['flacon_id'], 0)
+        self.assertIn(self.parfum_sauvage.id, res['parfums_existants_recommandes'])
+        self.assertEqual(res['essences_pre_faites'], [])
+        self.assertIn("prêts à l'emploi", res['message'])
+
+    def test_unlimited_budget_answer_continues_recommendation(self):
+        history = [
+            {'role': 'user', 'content': 'Je veux un parfum boisé pour homme en 100ml, budget maximal'},
+            {'role': 'assistant', 'content': 'Quel est votre budget maximal en FCFA Greg ?'},
+        ]
+        for answer in ('aucune limite', 'je nai pas de budget limite'):
+            with self.subTest(answer=answer):
+                res = recommander_local(answer, history=history)
+                self.assertNotIn('quel est votre budget', res['message'].lower())
+                self.assertGreater(res['flacon_id'], 0)
+                self.assertEqual(res['essences_pre_faites'][0]['id'], self.essence_oud.id)
+                self.assertEqual(res['quantite_demandee_ml'], 100)
+                self.assertEqual(res['budget_max_fcfa'], 0)
+
+    def test_largest_option_followup_after_budget_question(self):
+        flacon_200 = Flacon.objects.create(
+            nom='Flacon Maximum 200ml',
+            reference_sku='FL-LOCAL-200',
+            contenance_ml=200,
+            prix_unitaire=Decimal('12000.00'),
+            stock_quantite=10,
+            actif=True,
+        )
+        history = [
+            {'role': 'user', 'content': 'budget maximal'},
+            {'role': 'assistant', 'content': 'Quel est votre budget maximal en FCFA Greg ?'},
+        ]
+        res = recommander_local(
+            'fait moi le plus gros truc que tu puisse trouver',
+            history=history,
+        )
+        self.assertNotIn('je suis là pour discuter', res['message'].lower())
+        self.assertEqual(res['quantite_demandee_ml'], 200)
+        self.assertEqual(res['flacon_id'], flacon_200.id)
+        self.assertEqual(res['essences_pre_faites'][0]['id'], self.essence_oud.id)
+        self.assertEqual(res['budget_max_fcfa'], 0)
+
+    def test_unrecognized_request_asks_for_clarification(self):
+        res = recommander_local('ghrtz xyz qqq')
+        self.assertIn("pas sûr d'avoir compris", res['message'].lower())
 
     def test_budget_revision_in_single_message_end_to_end(self):
         res = recommander_local(
@@ -266,6 +348,44 @@ class LiaLocalModelTests(TestCase):
         self.assertEqual(res['flacon_id'], self.flacon_30.id)
         total_ml = sum(e['quantite_ml'] for e in res['essences_pre_faites'])
         self.assertAlmostEqual(total_ml, 13.5, places=2)
+
+    def test_low_budget_uses_cheapest_compatible_essence(self):
+        res = recommander_local("Fais-moi un parfum le moins cher avec un petit budget de 6000 FCFA")
+        self.assertEqual(res['flacon_id'], self.flacon_30.id)
+        self.assertEqual(res['essences_pre_faites'][0]['id'], self.essence_frais.id)
+
+    def test_blend_selects_multiple_essences_with_stock_and_budget(self):
+        from laboratoire.lia_local_model import _select_essence_blend
+
+        candidates = [
+            {'id': 1, 'score': 1.0, 'prix_par_ml': 200.0, 'stock_ml': 8.0},
+            {'id': 2, 'score': 0.9, 'prix_par_ml': 100.0, 'stock_ml': 6.0},
+            {'id': 3, 'score': 0.8, 'prix_par_ml': 50.0, 'stock_ml': 9.0},
+        ]
+        blend, cost = _select_essence_blend(
+            candidates,
+            required_ml=13.5,
+            budget_max=1000,
+            prefer_cheap=True,
+        )
+        self.assertEqual({item['id'] for item in blend}, {2, 3})
+        self.assertAlmostEqual(sum(item['quantite_ml'] for item in blend), 13.5, places=2)
+        self.assertLessEqual(cost, 1000)
+
+    def test_unlimited_budget_prefers_expensive_relevant_essences(self):
+        from laboratoire.lia_local_model import _select_essence_blend
+
+        candidates = [
+            {'id': 1, 'score': 1.0, 'prix_par_ml': 400.0, 'stock_ml': 9.0},
+            {'id': 2, 'score': 0.9, 'prix_par_ml': 300.0, 'stock_ml': 7.0},
+            {'id': 3, 'score': 0.8, 'prix_par_ml': 50.0, 'stock_ml': 20.0},
+        ]
+        blend, _ = _select_essence_blend(
+            candidates,
+            required_ml=13.5,
+            prefer_expensive=True,
+        )
+        self.assertEqual({item['id'] for item in blend}, {1, 2})
 
     def test_followup_refinement_preserves_context(self):
         history = [
@@ -402,6 +522,71 @@ class LiaLocalAPITests(APITestCase):
         self.assertEqual(len(resp.data['essences_pre_faites']), 1)
         self.assertEqual(resp.data['essences_pre_faites'][0]['id'], self.essence.id)
         self.assertAlmostEqual(resp.data['essences_pre_faites'][0]['quantite_ml'], 22.5, places=2)
+
+    @patch.dict('os.environ', {'LLM_PROVIDER': 'local'})
+    def test_api_uses_numeric_reply_to_budget_question(self):
+        self.client.force_authenticate(user=self.user)
+        first_response = self.client.post(
+            '/api/v1/lab/ia-recommandation/',
+            {'prompt': 'prix maximum'},
+            format='json',
+        )
+        self.assertEqual(first_response.status_code, status.HTTP_200_OK)
+        self.assertIn('budget maximal', first_response.data['message'].lower())
+
+        budget_response = self.client.post(
+            '/api/v1/lab/ia-recommandation/',
+            {'prompt': '200000'},
+            format='json',
+        )
+        self.assertEqual(budget_response.status_code, status.HTTP_200_OK)
+        self.assertNotIn('budget maximal', budget_response.data['message'].lower())
+        self.assertIsNotNone(budget_response.data['flacon'])
+        self.assertEqual(budget_response.data['essences_pre_faites'][0]['id'], self.essence.id)
+
+    @patch.dict('os.environ', {'LLM_PROVIDER': 'local'})
+    def test_anonymous_api_keeps_budget_context_with_session_cookie(self):
+        first_response = self.client.post(
+            '/api/v1/lab/ia-recommandation/',
+            {'prompt': 'prix maximum'},
+            format='json',
+        )
+        self.assertEqual(first_response.status_code, status.HTTP_200_OK)
+        self.assertIn('sessionid', first_response.cookies)
+        self.assertIn('budget maximal', first_response.data['message'].lower())
+
+        budget_response = self.client.post(
+            '/api/v1/lab/ia-recommandation/',
+            {'prompt': '200000'},
+            format='json',
+        )
+        self.assertEqual(budget_response.status_code, status.HTTP_200_OK)
+        self.assertNotIn('budget maximal', budget_response.data['message'].lower())
+        self.assertIsNotNone(budget_response.data['flacon'])
+        self.assertEqual(budget_response.data['essences_pre_faites'][0]['id'], self.essence.id)
+
+    @patch.dict('os.environ', {'LLM_PROVIDER': 'local'})
+    def test_anonymous_api_without_session_cookie_does_not_invent_context(self):
+        from rest_framework.test import APIClient
+
+        first_client = APIClient()
+        first_response = first_client.post(
+            '/api/v1/lab/ia-recommandation/',
+            {'prompt': 'prix maximum'},
+            format='json',
+        )
+        self.assertEqual(first_response.status_code, status.HTTP_200_OK)
+
+        second_client = APIClient()
+        budget_response = second_client.post(
+            '/api/v1/lab/ia-recommandation/',
+            {'prompt': '200000'},
+            format='json',
+        )
+        self.assertEqual(budget_response.status_code, status.HTTP_200_OK)
+        self.assertIn('budget maximal', budget_response.data['message'].lower())
+        self.assertIsNone(budget_response.data['flacon'])
+        self.assertEqual(budget_response.data['essences_pre_faites'], [])
 
     def test_management_command_train_lia(self):
         call_command('train_lia', evaluate=True)
