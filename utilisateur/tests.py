@@ -1578,7 +1578,151 @@ class CustomSocialAccountAdapterTest(TestCase):
         self.assertEqual(chosen_app.id, app1.id)
 
 
+class PrestataireCustomPromoCodeTests(APITestCase):
+    """Tests pour le code promo personnalisé lors de la demande prestataire et l'endpoint de vérification."""
 
+    def setUp(self):
+        self.check_url = '/api/v1/auth/prestataire/check-code-promo/'
+        self.apply_url = '/api/v1/auth/prestataire/apply/'
 
+        self.admin = User.objects.create_superuser(
+            username='admin_promo_test',
+            email='admin_promo@example.com',
+            password='AdminPassword123!',
+            telephone='+237699000001'
+        )
+        self.user1 = User.objects.create_user(
+            username='cand1',
+            email='cand1@example.com',
+            password='UserPassword123!',
+            telephone='+237699000002',
+            first_name='Alice'
+        )
+        self.user2 = User.objects.create_user(
+            username='cand2',
+            email='cand2@example.com',
+            password='UserPassword123!',
+            telephone='+237699000003',
+            first_name='Bob'
+        )
 
+    def _make_photo(self, name='photo.jpg'):
+        import io
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        buf = io.BytesIO()
+        img = Image.new('RGB', (10, 10), color='blue')
+        img.save(buf, 'jpeg')
+        buf.seek(0)
+        return SimpleUploadedFile(name, buf.getvalue(), content_type='image/jpeg')
+
+    def test_check_code_promo_disponible_et_indisponible(self):
+        from orders.models import CodePromoAdmin
+
+        Prestataire.objects.create(
+            client=self.user1.client,
+            code_promo='AliceVIP',
+            statut='en_attente',
+        )
+        CodePromoAdmin.objects.create(
+            code='ADMIN10',
+            reduction_pourcentage=Decimal('10.00'),
+        )
+
+        # Disponible (GET)
+        resp_ok = self.client.get(self.check_url, {'code_promo': 'BobStyle20'})
+        self.assertEqual(resp_ok.status_code, 200)
+        self.assertTrue(resp_ok.data['available'])
+        self.assertEqual(resp_ok.data['code_promo'], 'BobStyle20')
+
+        # Existant côté prestataire, insensible à la casse (POST)
+        resp_taken_prest = self.client.post(
+            self.check_url, {'code_promo': 'alicevip'}, format='json'
+        )
+        self.assertEqual(resp_taken_prest.status_code, 200)
+        self.assertFalse(resp_taken_prest.data['available'])
+
+        # Existant côté CodePromoAdmin
+        resp_taken_admin = self.client.get(self.check_url, {'code': 'admin10'})
+        self.assertEqual(resp_taken_admin.status_code, 200)
+        self.assertFalse(resp_taken_admin.data['available'])
+
+        # Paramètre manquant -> 400
+        resp_missing = self.client.get(self.check_url)
+        self.assertEqual(resp_missing.status_code, 400)
+        self.assertFalse(resp_missing.data['available'])
+
+        # Format invalide (espace ou trop court) -> 400
+        resp_bad = self.client.post(
+            self.check_url, {'code_promo': 'AB'}, format='json'
+        )
+        self.assertEqual(resp_bad.status_code, 400)
+        resp_space = self.client.post(
+            self.check_url, {'code_promo': 'MON CODE'}, format='json'
+        )
+        self.assertEqual(resp_space.status_code, 400)
+
+    def test_apply_et_validate_conservent_code_promo_personnalise(self):
+        self.client.force_authenticate(user=self.user1)
+
+        resp_apply = self.client.post(
+            self.apply_url,
+            {'photo': self._make_photo(), 'code_promo': 'Alice-2026'},
+            format='multipart',
+        )
+        self.assertEqual(resp_apply.status_code, 201)
+        self.assertEqual(resp_apply.data['code_promo'], 'Alice-2026')
+
+        prestataire = Prestataire.objects.get(client=self.user1.client)
+        self.assertEqual(prestataire.code_promo, 'Alice-2026')
+        self.assertEqual(prestataire.statut, 'en_attente')
+
+        # Un deuxième utilisateur ne peut pas prendre le même code (même en minuscules)
+        self.client.force_authenticate(user=self.user2)
+        resp_dup = self.client.post(
+            self.apply_url,
+            {'photo': self._make_photo('p2.jpg'), 'code_promo': 'alice-2026'},
+            format='multipart',
+        )
+        self.assertEqual(resp_dup.status_code, 400)
+        self.assertIn('code_promo', resp_dup.data)
+
+        # Validation admin : conserve 'Alice-2026' au lieu d'écraser avec ACC-XXXX
+        self.client.force_authenticate(user=self.admin)
+        validate_url = f'/api/v1/auth/admin/prestataires/validate/{prestataire.pk}/'
+        resp_val = self.client.patch(
+            validate_url,
+            {'taux_commission': '10.00', 'reduction_client_pourcentage': '5.00'},
+            format='json',
+        )
+        self.assertEqual(resp_val.status_code, 200)
+        self.assertEqual(resp_val.data['code_promo'], 'Alice-2026')
+        prestataire.refresh_from_db()
+        self.assertEqual(prestataire.statut, 'actif')
+        self.assertEqual(prestataire.code_promo, 'Alice-2026')
+
+    def test_apply_sans_code_promo_genere_un_code_a_la_validation(self):
+        self.client.force_authenticate(user=self.user2)
+
+        resp_apply = self.client.post(
+            self.apply_url,
+            {'photo': self._make_photo('p3.jpg'), 'code_promo': ''},
+            format='multipart',
+        )
+        self.assertEqual(resp_apply.status_code, 201)
+        self.assertIsNone(resp_apply.data['code_promo'])
+
+        prestataire = Prestataire.objects.get(client=self.user2.client)
+        self.assertIsNone(prestataire.code_promo)
+
+        self.client.force_authenticate(user=self.admin)
+        validate_url = f'/api/v1/auth/admin/prestataires/validate/{prestataire.pk}/'
+        resp_val = self.client.patch(
+            validate_url,
+            {'taux_commission': '12.00', 'reduction_client_pourcentage': '5.00'},
+            format='json',
+        )
+        self.assertEqual(resp_val.status_code, 200)
+        self.assertTrue(resp_val.data['code_promo'].startswith('ACC-'))
 

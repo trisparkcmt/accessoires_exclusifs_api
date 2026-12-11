@@ -407,7 +407,7 @@ class EssenceSerializer(serializers.ModelSerializer):
         model = Essence
         fields = [
             'id', 'marque', 'nom', 'slug', 'categorie', 'code_reference',
-            'description', 'description_ia', 'fournisseur', 'origine_pays',
+            'description', 'description_ia', 'image_principale', 'fournisseur', 'origine_pays',
             'concentration_max', 'couleur', 'duree',
             'intensite', 'genre_cible',
             'notes_tete', 'notes_coeur', 'notes_fond',
@@ -433,6 +433,7 @@ class EssenceSerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         ret = super().to_representation(instance)
+        ret['image_principale'] = get_image_url(self.context.get('request'), instance.image_principale)
         ret['tags'] = TagEssenceSerializer(instance.tags_associes.all(), many=True).data
         ret['stock_total_ml'] = instance.stock_total_ml()
         ret['produits_finis'] = ProduitFiniEssenceInlineSerializer(
@@ -448,10 +449,14 @@ class EssenceSerializer(serializers.ModelSerializer):
 class EssenceLaboListSerializer(serializers.ModelSerializer):
     stock_total_ml = serializers.SerializerMethodField()
     prix_par_ml = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    image_principale = serializers.SerializerMethodField()
 
     class Meta:
         model = Essence
-        fields = ['id', 'marque', 'nom', 'categorie', 'stock_total_ml', 'prix_par_ml']
+        fields = ['id', 'marque', 'nom', 'categorie', 'image_principale', 'stock_total_ml', 'prix_par_ml']
+
+    def get_image_principale(self, obj):
+        return get_image_url(self.context.get('request'), obj.image_principale)
 
     def get_stock_total_ml(self, obj):
         return obj.stock_total_ml()
@@ -472,6 +477,21 @@ class EssenceLaboDetailSerializer(EssenceSerializer):
         ret.pop('produits_finis', None)
         return ret
 
+
+class EssenceBulkImageSerializer(serializers.Serializer):
+    """Serializer pour appliquer une image unique à toutes les essences."""
+    image = serializers.ImageField(required=False)
+    image_principale = serializers.ImageField(required=False)
+
+    def validate(self, attrs):
+        image = attrs.get('image') or attrs.get('image_principale')
+        if not image:
+            raise serializers.ValidationError({
+                "image": "Veuillez fournir un fichier image ('image' ou 'image_principale')."
+            })
+        attrs['uploaded_image'] = image
+        return attrs
+
 # ============================================================
 # CATALOGUE : produits finis (essences vendues en flacon)
 # ============================================================
@@ -479,13 +499,17 @@ class EssenceLaboDetailSerializer(EssenceSerializer):
 class ProduitFiniEssenceInlineSerializer(serializers.ModelSerializer):
     """Présentation simplifiée des formats/tailles disponibles d'une essence dans la boutique."""
     stock_disponible = serializers.SerializerMethodField()
+    image_principale = serializers.SerializerMethodField()
 
     class Meta:
         model = ProduitFiniEssence
         fields = [
             'id', 'taille_ml', 'prix', 'prix_promotionnel', 'prix_actuel',
-            'stock_disponible', 'actif'
+            'stock_disponible', 'image_principale', 'actif'
         ]
+
+    def get_image_principale(self, obj):
+        return get_image_url(self.context.get('request'), obj.essence.image_principale) if obj.essence else None
 
     @extend_schema_field(OpenApiTypes.INT)
     def get_stock_disponible(self, obj):
@@ -503,18 +527,22 @@ class EssencePublicSerializer(serializers.ModelSerializer):
     moments_journee = serializers.ListField(child=serializers.CharField(), read_only=True)
     stock_total_ml = serializers.SerializerMethodField()
     produits_finis = serializers.SerializerMethodField()
+    image_principale = serializers.SerializerMethodField()
 
     class Meta:
         model = Essence
         fields = [
             'id', 'marque', 'nom', 'slug', 'categorie', 'code_reference',
-            'description', 'origine_pays', 'concentration_max', 'couleur',
+            'description', 'image_principale', 'origine_pays', 'concentration_max', 'couleur',
             'duree', 'intensite', 'genre_cible',
             'notes_tete', 'notes_coeur', 'notes_fond',
             'famille_olfactive', 'humeurs_compatibles',
             'occasions', 'saisons_compatibles', 'moments_journee',
             'prix_par_ml', 'actif', 'stock_total_ml', 'produits_finis',
         ]
+
+    def get_image_principale(self, obj):
+        return get_image_url(self.context.get('request'), obj.image_principale)
 
     def get_stock_total_ml(self, obj):
         return obj.stock_total_ml()
@@ -537,12 +565,16 @@ class ProduitFiniEssencePublicSerializer(serializers.ModelSerializer):
     nom = serializers.CharField(source='essence.nom', read_only=True)
     categorie = serializers.CharField(source='essence.categorie', read_only=True)
     essence_details = EssencePublicSerializer(source='essence', read_only=True)
+    image_principale = serializers.SerializerMethodField()
     stock_disponible = serializers.SerializerMethodField()
     is_favori = serializers.SerializerMethodField()
 
     class Meta:
         model = ProduitFiniEssence
-        fields = ['id', 'essence', 'essence_details', 'marque', 'nom', 'categorie', 'taille_ml', 'prix', 'prix_promotionnel', 'prix_actuel', 'stock_disponible', 'is_favori', 'actif']
+        fields = ['id', 'essence', 'essence_details', 'image_principale', 'marque', 'nom', 'categorie', 'taille_ml', 'prix', 'prix_promotionnel', 'prix_actuel', 'stock_disponible', 'is_favori', 'actif']
+
+    def get_image_principale(self, obj):
+        return get_image_url(self.context.get('request'), obj.essence.image_principale) if obj.essence else None
 
     @extend_schema_field(OpenApiTypes.INT)
     def get_stock_disponible(self, obj):
@@ -562,6 +594,7 @@ class ProduitFiniEssencePublicSerializer(serializers.ModelSerializer):
 
 class LotEssenceSerializer(serializers.ModelSerializer):
     essence_details = EssenceLaboListSerializer(source='essence', read_only=True)
+    image_principale = serializers.SerializerMethodField()
     cout_achat_total = serializers.SerializerMethodField()
     chiffre_affaires_genere = serializers.SerializerMethodField()
     benefice_lot = serializers.SerializerMethodField()
@@ -570,7 +603,7 @@ class LotEssenceSerializer(serializers.ModelSerializer):
     class Meta:
         model = LotEssence
         fields = [
-            'id', 'essence', 'essence_details', 'stock_ml',
+            'id', 'essence', 'essence_details', 'image_principale', 'stock_ml',
             'stock_precedent_ml', 'quantite_initiale_ml',
             'prix_achat_par_ml',
             'cout_achat_total', 'chiffre_affaires_genere', 'benefice_lot', 'est_termine',
@@ -578,6 +611,9 @@ class LotEssenceSerializer(serializers.ModelSerializer):
             'date_reception', 'reference_fournisseur'
         ]
         read_only_fields = ['date_reception', 'cout_achat_total', 'chiffre_affaires_genere', 'benefice_lot', 'est_termine']
+
+    def get_image_principale(self, obj):
+        return get_image_url(self.context.get('request'), obj.essence.image_principale) if obj.essence else None
 
     def create(self, validated_data):
         essence = validated_data.get('essence')
@@ -609,6 +645,7 @@ class LotEssenceSerializer(serializers.ModelSerializer):
 
 class ProduitFiniEssenceSerializer(serializers.ModelSerializer):
     essence_details = EssenceSerializer(source='essence', read_only=True)
+    image_principale = serializers.SerializerMethodField()
     prix_actuel = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     prix_par_ml = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     stock_disponible = serializers.SerializerMethodField()
@@ -616,10 +653,13 @@ class ProduitFiniEssenceSerializer(serializers.ModelSerializer):
     class Meta:
         model = ProduitFiniEssence
         fields = [
-            'id', 'essence', 'essence_details', 'taille_ml',
+            'id', 'essence', 'essence_details', 'image_principale', 'taille_ml',
             'prix', 'prix_promotionnel', 'prix_actuel', 'prix_par_ml',
             'stock_disponible', 'actif'
         ]
+
+    def get_image_principale(self, obj):
+        return get_image_url(self.context.get('request'), obj.essence.image_principale) if obj.essence else None
 
     @extend_schema_field(OpenApiTypes.INT)
     def get_stock_disponible(self, obj):

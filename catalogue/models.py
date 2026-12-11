@@ -487,6 +487,14 @@ class Essence(models.Model):
     description = models.TextField(blank=True)
     description_ia = models.TextField(blank=True)
 
+    # Image
+    image_principale = models.ImageField(
+        upload_to=upload_to_essence,
+        blank=True,
+        null=True,
+        help_text="Image principale de l'essence (jpg, png, webp)"
+    )
+
     # Fournisseur & technique
 
     fournisseur = models.CharField(max_length=200, blank=True)

@@ -378,8 +378,8 @@ class EssenceAdmin(admin.ModelAdmin):
         ('Tarification & Seuil', {
             'fields': ('prix_par_ml', 'seuil_alerte_ml')
         }),
-        ('Descriptions', {
-            'fields': ('description', 'description_ia')
+        ('Descriptions & Image', {
+            'fields': ('description', 'description_ia', 'image_principale')
         }),
         ('Fournisseur & Technique', {
             'fields': ('fournisseur', 'origine_pays', 'concentration_max', 'couleur', 'duree')

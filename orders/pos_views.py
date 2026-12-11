@@ -100,7 +100,8 @@ class POSProductSearchView(APIView):
                 stock_flacons = int(stock_ml // e.taille_ml) if e.taille_ml > 0 else 0
                 if stock_flacons <= 0:
                     continue
-                image_url = None
+                from catalogue.serializers import get_image_url
+                image_url = get_image_url(request, e.essence.image_principale) if e.essence else None
                 results.append({
                     "id": e.id,
                     "type": "essence",

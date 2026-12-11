@@ -349,7 +349,7 @@ class AppliquerCodePromoSerializer(serializers.Serializer):
         # 1. Chercher si c'est un prestataire actif
         try:
             from utilisateur.models import Prestataire
-            prestataire = Prestataire.objects.get(code_promo=code, statut='actif')
+            prestataire = Prestataire.objects.get(code_promo__iexact=code, statut='actif')
             data['prestataire_obj'] = prestataire
             return data
         except Prestataire.DoesNotExist:
@@ -409,7 +409,11 @@ class CodePromoAdminSerializer(serializers.ModelSerializer):
 
     def validate_code(self, value):
         if value:
-            return value.strip().upper()
+            code = value.strip().upper()
+            from utilisateur.models import Prestataire
+            if Prestataire.objects.filter(code_promo__iexact=code).exists():
+                raise serializers.ValidationError("Ce code promo est déjà utilisé par un prestataire.")
+            return code
         return value
 
     def validate_clients_autorises(self, users):
@@ -557,10 +561,12 @@ class CommandeProduitFiniEssenceSerializer(serializers.ModelSerializer):
 
         produit = obj.produit_fini_essence
         essence = produit.essence
+        from catalogue.serializers import get_image_url
         return {
             'id': produit.id,
             'nom': produit.essence.nom if essence else None,
             'marque': essence.marque if essence else None,
+            'image_principale': get_image_url(self.context.get('request'), essence.image_principale) if essence else None,
             'taille_ml': produit.taille_ml,
             'prix': str(produit.prix),
             'prix_promotionnel': str(produit.prix_promotionnel) if produit.prix_promotionnel is not None else None,
@@ -1156,7 +1162,7 @@ class PasserCommandeCompositionDirecteSerializer(serializers.Serializer):
         if code_promo:
             try:
                 from utilisateur.models import Prestataire
-                prestataire = Prestataire.objects.get(code_promo=code_promo, statut='actif')
+                prestataire = Prestataire.objects.get(code_promo__iexact=code_promo, statut='actif')
                 data['prestataire_obj'] = prestataire
             except Prestataire.DoesNotExist:
                 try:

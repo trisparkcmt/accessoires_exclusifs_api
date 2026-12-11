@@ -21,7 +21,7 @@ from rest_framework.pagination import PageNumberPagination
 from django.shortcuts import get_object_or_404, render
 from django.core.mail import send_mail, EmailMultiAlternatives
 from django.template.loader import render_to_string
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Q, Sum
 from django.utils import timezone
 from dj_rest_auth.views import LoginView, PasswordResetView, LogoutView
@@ -34,8 +34,10 @@ from .serializers import (
     LivreurSerializer, LivreurUpdateSerializer, LivreurCommandeSerializer,
     ServeusesSerializer, ServeusesUpdateSerializer, DepenseSerializer, ClientSerializer,
     BoutiqueSerializer, BoutiqueApplicationSerializer, BoutiqueMeUpdateSerializer, BoutiqueAdminUpdateSerializer, BoutiqueValidationSerializer, BoutiqueAdminDetailSerializer,
-    VenteBoutiqueSerializer, VersementBoutiqueSerializer
+    VenteBoutiqueSerializer, VersementBoutiqueSerializer,
+    normalize_and_validate_promo_code, is_promo_code_available,
 )
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from .models import Prestataire, User, Notification, PayoutTransaction, CommissionLog, Livreur, Serveuse, Client, Depense, Boutique
 from orders.models import Commande
 from .throttles import (
@@ -282,8 +284,13 @@ class CustomLogoutView(LogoutView):
 def generate_promo_code(length=4):
     """Génère un code promo unique de type ACC-XXXXXX"""
     chars = string.ascii_uppercase + string.digits
-    code = ''.join(random.choice(chars) for _ in range(length))
-    return f"ACC-{code}"
+    for _ in range(50):
+        code = ''.join(random.choice(chars) for _ in range(length))
+        candidate = f"ACC-{code}"
+        if is_promo_code_available(candidate):
+            return candidate
+    # Fallback étendu si l'espace à 4 caractères est très saturé
+    return f"ACC-{''.join(random.choice(chars) for _ in range(length + 4))}"
 
 class AdminPagination(PageNumberPagination):
     """Configuration de la pagination pour l'admin (50 par page)"""
@@ -1074,7 +1081,13 @@ def apply_prestataire(request):
     
     serializer = PrestataireApplicationSerializer(data=request.data)
     if serializer.is_valid():
-        serializer.save(client=user.client, statut='en_attente')
+        try:
+            prestataire = serializer.save(client=user.client, statut='en_attente')
+        except IntegrityError:
+            return Response(
+                {"code_promo": ["Ce code promo existe déjà. Veuillez en choisir un autre."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         send_mail(
             "Demande de partenariat reçue",
             f"Bonjour {user.first_name}, votre demande pour devenir prestataire est bien reçue.",
@@ -1082,8 +1095,72 @@ def apply_prestataire(request):
             [user.email],
             fail_silently=True,
         )
-        return Response({"detail": "Demande envoyée avec succès."}, status=status.HTTP_201_CREATED)
+        return Response(
+            {
+                "detail": "Demande envoyée avec succès.",
+                "code_promo": prestataire.code_promo,
+            },
+            status=status.HTTP_201_CREATED,
+        )
     return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+
+@api_view(['GET', 'POST'])
+@permission_classes([AllowAny])
+def check_prestataire_promo_code(request):
+    """
+    Vérifie si un code promo souhaité par un futur prestataire est valide et disponible
+    avant d'envoyer sa demande.
+    """
+    raw_code = (
+        request.data.get('code_promo')
+        or request.data.get('code')
+        or request.query_params.get('code_promo')
+        or request.query_params.get('code')
+    )
+
+    if raw_code is None or not str(raw_code).strip():
+        return Response(
+            {
+                "available": False,
+                "code_promo": None,
+                "detail": "Veuillez fournir un code promo à vérifier.",
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    try:
+        code = normalize_and_validate_promo_code(raw_code)
+    except DRFValidationError as exc:
+        detail = exc.detail[0] if isinstance(exc.detail, list) and exc.detail else str(exc.detail)
+        return Response(
+            {
+                "available": False,
+                "code_promo": str(raw_code).strip(),
+                "detail": str(detail),
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    available = is_promo_code_available(code)
+    if available:
+        return Response(
+            {
+                "available": True,
+                "code_promo": code,
+                "detail": "Ce code promo est disponible.",
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    return Response(
+        {
+            "available": False,
+            "code_promo": code,
+            "detail": "Ce code promo existe déjà. Veuillez en choisir un autre.",
+        },
+        status=status.HTTP_200_OK,
+    )
 
 
 @api_view(['DELETE'])
@@ -1980,8 +2057,12 @@ def validate_prestataire(request, pk):
         
     serializer = PrestataireValidationSerializer(prestataire, data=request.data)
     if serializer.is_valid():
-        # Génération du code promo et activation
-        promo_code = generate_promo_code()
+        # Utilise le code promo choisi lors de la demande (ou saisi par l'admin), sinon génère un code unique
+        promo_code = (
+            serializer.validated_data.get('code_promo')
+            or (prestataire.code_promo.strip() if prestataire.code_promo else None)
+            or generate_promo_code()
+        )
         prestataire = serializer.save(statut='actif', code_promo=promo_code)
         
         # EMAIL HTML : Félicitations et envoi des conditions

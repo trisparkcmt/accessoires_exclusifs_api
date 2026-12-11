@@ -28,7 +28,7 @@ from utilisateur.permissions import is_active_serveuse
 from .models import CategorieParfum, LotEssence, Parfum, Essence, Accessoire, Flacon, Favori, Ingredient, ProduitFiniEssence, Tag, TypeAccessoire, TypeFlacon, NotificationCatalogue, MouvementStock, EntrepriseInfo
 from .serializers import (
     AccessoireAdminDetailSerializer, AccessoireAdminListSerializer, AccessoirePublicDetailSerializer, AccessoirePublicListSerializer, AccessoireSimilaireSerializer, CategorieParfumSerializer, EssenceLaboDetailSerializer, EssenceLaboListSerializer, LotEssenceSerializer, ParfumAdminDetailSerializer, ParfumAdminListSerializer, ParfumPublicDetailSerializer, ParfumPublicListSerializer, ParfumSerializer, EssenceSerializer, EssencePublicSerializer,
-    AccessoireSerializer, FlaconSerializer, FlaconPublicSerializer, FlaconAdminSerializer, ParfumSimilaireSerializer, EssenceCreateFullSerializer,
+    AccessoireSerializer, FlaconSerializer, FlaconPublicSerializer, FlaconAdminSerializer, ParfumSimilaireSerializer, EssenceCreateFullSerializer, EssenceBulkImageSerializer,
     IngredientSerializer, FavoriSerializer, ProduitFiniEssencePublicSerializer, ProduitFiniEssenceSerializer, PromotionSerializer, TagSelectSerializer, TagSerializer, TypeAccessoireSerializer, TypeFlaconSerializer, NotificationCatalogueSerializer, NotificationCatalogueUpdateSerializer, EntrepriseInfoSerializer,
     get_image_url, UnifiedBestsellerHotsellerSerializer,
 )
@@ -577,6 +577,8 @@ class EssenceViewSet(viewsets.ModelViewSet):
 
     def get_serializer_class(self):
         from utilisateur.permissions import is_privileged_dashboard_user
+        if self.action == 'appliquer_image_toutes':
+            return EssenceBulkImageSerializer
         if self.action in ['create', 'update', 'partial_update']:
             return EssenceCreateFullSerializer
         if is_privileged_dashboard_user(self.request):
@@ -589,6 +591,64 @@ class EssenceViewSet(viewsets.ModelViewSet):
             return EssenceLaboDetailSerializer
 
         return EssencePublicSerializer
+
+    @extend_schema(
+        summary="Appliquer une image à toutes les essences",
+        description=(
+            "Reçoit une image (multipart/form-data, champ 'image' ou 'image_principale'), "
+            "l'enregistre une seule fois dans le stockage puis l'applique à toutes les essences."
+        ),
+        tags=["Essences"],
+        request=EssenceBulkImageSerializer,
+        responses={200: {"type": "object"}},
+    )
+    @action(
+        detail=False,
+        methods=['post', 'patch'],
+        url_path='appliquer-image-toutes',
+        permission_classes=[IsAdminOrServeuse],
+        parser_classes=[MultiPartParser, FormParser],
+    )
+    def appliquer_image_toutes(self, request):
+        import os
+        import uuid
+        from django.core.files.storage import default_storage
+        from .utils import compress_image_to_webp
+
+        serializer = EssenceBulkImageSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        uploaded_file = serializer.validated_data['uploaded_image']
+
+        compressed = compress_image_to_webp(uploaded_file)
+        file_to_save = compressed or uploaded_file
+        original_name = getattr(file_to_save, 'name', None) or getattr(uploaded_file, 'name', 'essence.webp')
+        _, ext = os.path.splitext(os.path.basename(original_name))
+        ext = ext or '.webp'
+        storage_target = f"essences/globale/{uuid.uuid4().hex[:12]}{ext.lower()}"
+
+        if hasattr(file_to_save, 'seek'):
+            file_to_save.seek(0)
+        saved_path = default_storage.save(storage_target, file_to_save)
+
+        essences_mises_a_jour = Essence.objects.all().update(image_principale=saved_path)
+
+        try:
+            raw_url = default_storage.url(saved_path)
+            if raw_url.startswith(('http://', 'https://')):
+                image_url = raw_url
+            else:
+                image_url = request.build_absolute_uri(raw_url)
+        except Exception:
+            image_url = saved_path
+
+        return Response(
+            {
+                "detail": "Image appliquée à toutes les essences avec succès.",
+                "essences_mises_a_jour": essences_mises_a_jour,
+                "image_principale": image_url,
+            },
+            status=status.HTTP_200_OK,
+        )
 
 class LotEssenceViewSet(viewsets.ModelViewSet):
     serializer_class = LotEssenceSerializer
@@ -637,6 +697,8 @@ class ProduitFiniEssenceViewSet(viewsets.ModelViewSet):
     def get_serializer_class(self):
         from utilisateur.permissions import is_privileged_dashboard_user
 
+        if self.action == 'appliquer_image_toutes':
+            return EssenceBulkImageSerializer
         if self.action in ['create', 'update', 'partial_update']:
             return ProduitFiniEssenceSerializer   # sérialiseur d'écriture
 

@@ -1,3 +1,4 @@
+import re
 from rest_framework import serializers
 from django.conf import settings
 from django.db import transaction
@@ -17,6 +18,7 @@ from orders.models import (
     CommandeProduitFiniEssence,
     CommandeLigneEssencePersonnalisee,
     CommandeLigneDiffuseurParfum,
+    CodePromoAdmin,
 )
 from orders.serializers import ParfumPersoDetailSerializer
 
@@ -273,23 +275,93 @@ class PrestataireDashboardSerializer(serializers.ModelSerializer):
 
 
 
+PROMO_CODE_PATTERN = re.compile(r'^[A-Za-z0-9_-]+$')
+
+
+def normalize_and_validate_promo_code(raw_code):
+    """Normalise et valide le format d'un code promo personnalisé."""
+    if raw_code is None:
+        return None
+    code = str(raw_code).strip()
+    if not code:
+        return None
+    if len(code) < 3 or len(code) > 50:
+        raise serializers.ValidationError(
+            "Le code promo doit contenir entre 3 et 50 caractères."
+        )
+    if not PROMO_CODE_PATTERN.match(code):
+        raise serializers.ValidationError(
+            "Le code promo ne peut contenir que des lettres, chiffres, tirets (-) et underscores (_)."
+        )
+    return code
+
+
+def is_promo_code_available(code, exclude_prestataire_id=None):
+    """Vérifie l'unicité d'un code promo (insensible à la casse) côté prestataires et codes admin."""
+    if not code:
+        return False
+    prestataire_qs = Prestataire.objects.filter(code_promo__iexact=code)
+    if exclude_prestataire_id is not None:
+        prestataire_qs = prestataire_qs.exclude(pk=exclude_prestataire_id)
+    if prestataire_qs.exists():
+        return False
+    if CodePromoAdmin.objects.filter(code__iexact=code).exists():
+        return False
+    return True
+
+
 class PrestataireApplicationSerializer(serializers.ModelSerializer):
-    """Serializer pour la demande initiale de l'utilisateur (photo obligatoire)"""
+    """Serializer pour la demande initiale de l'utilisateur (photo obligatoire, code promo personnalisé optionnel)"""
     photo = serializers.ImageField(required=True)
+    code_promo = serializers.CharField(
+        max_length=50,
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+    )
 
     class Meta:
         model = Prestataire
-        fields = ['photo']
+        fields = ['photo', 'code_promo']
+
+    def validate_code_promo(self, value):
+        code = normalize_and_validate_promo_code(value)
+        if code is None:
+            return None
+        if not is_promo_code_available(code):
+            raise serializers.ValidationError(
+                "Ce code promo existe déjà. Veuillez en choisir un autre."
+            )
+        return code
+
 
 class PrestataireValidationSerializer(serializers.ModelSerializer):
     """Serializer pour la validation par l'administrateur"""
+    code_promo = serializers.CharField(
+        max_length=50,
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+    )
+
     class Meta:
         model = Prestataire
-        fields = ['taux_commission', 'reduction_client_pourcentage'] # L'admin doit obligatoirement remplir le taux et la réduction client
+        fields = ['taux_commission', 'reduction_client_pourcentage', 'code_promo'] # L'admin doit obligatoirement remplir le taux et la réduction client
         extra_kwargs = {
             'taux_commission': {'required': True},
             'reduction_client_pourcentage': {'required': True}
         }
+
+    def validate_code_promo(self, value):
+        code = normalize_and_validate_promo_code(value)
+        if code is None:
+            return None
+        exclude_pk = self.instance.pk if self.instance else None
+        if not is_promo_code_available(code, exclude_prestataire_id=exclude_pk):
+            raise serializers.ValidationError(
+                "Ce code promo existe déjà. Veuillez en choisir un autre."
+            )
+        return code
 
 class UserSerializer(serializers.ModelSerializer):
     """Serializer pour les données de base de l'utilisateur"""

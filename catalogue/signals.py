@@ -753,6 +753,11 @@ def compresser_images_flacon(sender, instance, **kwargs):
     compress_model_images(instance, ['image_principale', 'image_supp_1', 'image_supp_2', 'image_supp_3', 'image_supp_4'])
 
 
+@receiver(pre_save, sender=Essence)
+def compresser_images_essence(sender, instance, **kwargs):
+    compress_model_images(instance, ['image_principale'])
+
+
 @receiver(pre_save, sender=ProduitFiniEssence)
 def compresser_images_produit_fini_essence(sender, instance, **kwargs):
     compress_model_images(instance, ['image_principale', 'image_supp_1', 'image_supp_2', 'image_supp_3', 'image_supp_4'])

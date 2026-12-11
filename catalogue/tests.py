@@ -1569,6 +1569,130 @@ class ImportParfumsLogicTest(TestCase):
         self.assertTrue(parfum_apres.actif)
 
 
+class EssenceBulkImageTests(APITestCase):
+    """Tests pour l'endpoint d'application d'une image unique à toutes les essences."""
+
+    def setUp(self):
+        User = get_user_model()
+        self.admin = User.objects.create_superuser(
+            username='admin_essence_img',
+            email='admin_essence_img@example.com',
+            password='AdminPassword123!',
+            telephone='+237688000001'
+        )
+        self.client_user = User.objects.create_user(
+            username='client_essence_img',
+            email='client_essence_img@example.com',
+            password='UserPassword123!',
+            telephone='+237688000002'
+        )
+        self.e1 = Essence.objects.create(
+            marque='Dior',
+            nom='Sauvage Essence',
+            categorie='premium',
+            code_reference='ESS-IMG-001',
+            prix_par_ml=Decimal('500.00'),
+            actif=True,
+        )
+        self.e2 = Essence.objects.create(
+            marque='YSL',
+            nom='Libre Essence',
+            categorie='high',
+            code_reference='ESS-IMG-002',
+            prix_par_ml=Decimal('600.00'),
+            actif=False,
+        )
+        self.lot1 = LotEssence.objects.create(
+            essence=self.e1,
+            quantite_initiale_ml=Decimal('100.00'),
+            stock_ml=Decimal('100.00'),
+            prix_achat_par_ml=Decimal('100.00'),
+            actif=True,
+        )
+        self.pfe1 = ProduitFiniEssence.objects.create(
+            essence=self.e1,
+            taille_ml=15,
+            prix=Decimal('10000.00'),
+            actif=True,
+        )
+        self.lab_url = '/api/v1/lab/essences/appliquer-image-toutes/'
+        self.shop_url = '/api/v1/shop/essences/appliquer-image-toutes/'
+
+    def test_appliquer_image_toutes_permission_requise(self):
+        img = creer_image_test('ess.jpg')
+        resp_anon = self.client.post(self.lab_url, {'image': img}, format='multipart')
+        self.assertEqual(resp_anon.status_code, 401)
+
+        self.client.force_authenticate(user=self.client_user)
+        img2 = creer_image_test('ess2.jpg')
+        resp_client = self.client.post(self.lab_url, {'image': img2}, format='multipart')
+        self.assertEqual(resp_client.status_code, 403)
+
+    def test_appliquer_image_toutes_essences_et_lecture(self):
+        with tempfile.TemporaryDirectory() as tmp_media:
+            with override_settings(MEDIA_ROOT=tmp_media):
+                self.client.force_authenticate(user=self.admin)
+
+                # Sans image -> 400
+                resp_empty = self.client.post(self.lab_url, {}, format='multipart')
+                self.assertEqual(resp_empty.status_code, 400)
+
+                # Envoi d'une image sur /lab/essences/appliquer-image-toutes/
+                img = creer_image_test('global_essence.png', format='PNG')
+                resp = self.client.post(self.lab_url, {'image': img}, format='multipart')
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.data['essences_mises_a_jour'], 2)
+                self.assertTrue(resp.data['image_principale'])
+                self.assertIn('.webp', resp.data['image_principale'])
+
+                self.e1.refresh_from_db()
+                self.e2.refresh_from_db()
+                self.assertTrue(self.e1.image_principale.name)
+                self.assertEqual(self.e1.image_principale.name, self.e2.image_principale.name)
+
+                # Vérifie que les endpoints de lecture (essences, produits finis, lots) renvoient l'image
+                self.client.force_authenticate(user=None)
+                resp_lab_list = self.client.get('/api/v1/lab/essences/?context=labo')
+                self.assertEqual(resp_lab_list.status_code, 200)
+                items = resp_lab_list.data.get('resultats', resp_lab_list.data)
+                matching = [item for item in items if item['id'] == self.e1.id]
+                self.assertEqual(len(matching), 1)
+                self.assertIn('.webp', matching[0]['image_principale'])
+
+                resp_lab_dispo = self.client.get('/api/v1/lab/labo/essences/disponible/')
+                self.assertEqual(resp_lab_dispo.status_code, 200)
+                dispo_match = [item for item in resp_lab_dispo.data if item['id'] == self.e1.id]
+                self.assertEqual(len(dispo_match), 1)
+                self.assertIn('.webp', dispo_match[0]['image_principale'])
+
+                resp_pfe = self.client.get('/api/v1/shop/produits-essence/')
+                self.assertEqual(resp_pfe.status_code, 200)
+                pfe_items = resp_pfe.data.get('resultats', resp_pfe.data) if isinstance(resp_pfe.data, dict) else resp_pfe.data
+                pfe_match = [item for item in pfe_items if item['id'] == self.pfe1.id]
+                self.assertEqual(len(pfe_match), 1)
+                self.assertIn('.webp', pfe_match[0]['image_principale'])
+                self.assertIn('.webp', pfe_match[0]['essence_details']['image_principale'])
+
+                resp_lots = self.client.get('/api/v1/lab/lots-essence/')
+                self.assertEqual(resp_lots.status_code, 200)
+                lot_items = resp_lots.data.get('resultats', resp_lots.data) if isinstance(resp_lots.data, dict) else resp_lots.data
+                lot_match = [item for item in lot_items if item['id'] == self.lot1.id]
+                self.assertEqual(len(lot_match), 1)
+                self.assertIn('.webp', lot_match[0]['image_principale'])
+                self.assertIn('.webp', lot_match[0]['essence_details']['image_principale'])
+
+                # Vérifie également l'alias PATCH avec le champ 'image_principale' sur /shop/essences/
+                self.client.force_authenticate(user=self.admin)
+                img2 = creer_image_test('global_essence_2.jpg', format='JPEG')
+                resp_shop = self.client.patch(self.shop_url, {'image_principale': img2}, format='multipart')
+                self.assertEqual(resp_shop.status_code, 200)
+                self.e1.refresh_from_db()
+                self.e2.refresh_from_db()
+                self.assertEqual(self.e1.image_principale.name, self.e2.image_principale.name)
+                self.assertNotEqual(resp.data['image_principale'], resp_shop.data['image_principale'])
+
+
+
 
 
 

@@ -2,6 +2,7 @@ from django.urls import path, include
 from utilisateur.views import (
     manage_me, change_email, upload_photo_profil, GoogleLogin, apply_prestataire, supprimer_compte, 
     cancel_prestataire_application, list_prestataire_requests, validate_prestataire,
+    check_prestataire_promo_code,
     prestataire_dashboard, prestataire_finance_history, prestataire_payouts_list,
     apply_boutique, cancel_boutique_application, me_boutique, me_boutique_produits, admin_boutiques_list, admin_boutique_detail, admin_boutique_produits, validate_boutique,
     me_boutique_ventes, me_boutique_portefeuille, admin_boutiques_financier, admin_boutique_effectuer_versement,
@@ -60,6 +61,7 @@ urlpatterns = [
     path('me/supprimer-compte/', supprimer_compte, name='me-supprimer-compte'),
 
     # Workflow Prestataire (Côté Client)
+    path('prestataire/check-code-promo/', check_prestataire_promo_code, name='prestataire-check-code-promo'),
     path('prestataire/apply/', apply_prestataire, name='prestataire-apply'),
     path('prestataire/cancel/', cancel_prestataire_application, name='prestataire-cancel'),
     path('prestataire/dashboard/', prestataire_dashboard, name='prestataire-dashboard'),

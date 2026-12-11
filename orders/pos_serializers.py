@@ -67,7 +67,7 @@ class POSCommandeCreateSerializer(serializers.Serializer):
         if code_promo:
             code_clean = code_promo.strip()
             # Chercher d'abord si c'est un prestataire actif
-            prestataire = Prestataire.objects.filter(code_promo=code_clean, statut='actif').first()
+            prestataire = Prestataire.objects.filter(code_promo__iexact=code_clean, statut='actif').first()
             if prestataire:
                 data['prestataire_obj'] = prestataire
             else:
