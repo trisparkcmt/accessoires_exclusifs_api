@@ -185,6 +185,73 @@ class LiaLocalModelTests(TestCase):
         c_unlimited_short = extraire_contraintes("aucune limite")
         self.assertTrue(c_unlimited_short['reset_budget'])
 
+    def test_premium_constraints_select_largest_flacon_and_expensive_essences(self):
+        from laboratoire.lia_local_model import extraire_contraintes
+
+        largest_prompt = extraire_contraintes('je veux le plus grand flacon')
+        self.assertEqual(largest_prompt['quantite_demandee_ml'], 0)
+        self.assertTrue(largest_prompt['prefer_largest_flacon'])
+
+        unlimited_prompt = extraire_contraintes("jai pas de limite de budget")
+        self.assertTrue(unlimited_prompt['prefer_largest_flacon'])
+        self.assertTrue(unlimited_prompt['prefer_expensive_essences'])
+
+        premium_prompt = extraire_contraintes("cest le plus chers que tu peux me composer ?")
+        self.assertTrue(premium_prompt['prefer_largest_flacon'])
+        self.assertTrue(premium_prompt['prefer_expensive_essences'])
+
+    def test_unlimited_budget_and_expensive_followup_choose_largest_compatible(self):
+        flacon_200 = Flacon.objects.create(
+            nom='Flacon Maximum 200ml',
+            reference_sku='FL-LOCAL-200-PREMIUM',
+            contenance_ml=200,
+            prix_unitaire=Decimal('12000.00'),
+            stock_quantite=10,
+            actif=True,
+        )
+        initial = recommander_local('propose moi un truc')
+        history = [
+            {'role': 'user', 'content': 'propose moi un truc'},
+            {'role': 'assistant', 'content': initial['message']},
+        ]
+
+        unlimited = recommander_local('jai pas de limite de budget', history=history)
+        self.assertEqual(unlimited['flacon_id'], flacon_200.id)
+        self.assertEqual(unlimited['essences_pre_faites'][0]['id'], self.essence_oud.id)
+
+        history.extend([
+            {'role': 'user', 'content': 'jai pas de limite de budget'},
+            {'role': 'assistant', 'content': unlimited['message']},
+        ])
+        premium = recommander_local(
+            'cest le plus chers que tu peux me composer ?',
+            history=history,
+        )
+        self.assertEqual(premium['flacon_id'], flacon_200.id)
+        self.assertEqual(premium['essences_pre_faites'][0]['id'], self.essence_oud.id)
+
+    def test_premium_selection_falls_back_to_largest_flacon_supported_by_essence_stock(self):
+        Flacon.objects.create(
+            nom='Flacon Maximum 200ml',
+            reference_sku='FL-LOCAL-200-LIMITED-ESSENCE',
+            contenance_ml=200,
+            prix_unitaire=Decimal('12000.00'),
+            stock_quantite=10,
+            actif=True,
+        )
+        LotEssence.objects.filter(
+            essence__in=[self.essence_vanille, self.essence_oud, self.essence_frais]
+        ).update(stock_ml=Decimal('30.00'))
+
+        res = recommander_local('aucune limite de budget')
+
+        self.assertEqual(res['flacon_id'], self.flacon_100.id)
+        total_ml = sum(item['quantite_ml'] for item in res['essences_pre_faites'])
+        self.assertAlmostEqual(total_ml, 45.0, places=2)
+        self.assertTrue(
+            all(item['quantite_ml'] <= 30.0 for item in res['essences_pre_faites'])
+        )
+
     def test_missing_budget_amount_asks_for_budget(self):
         res = recommander_local("avec un budget maximal")
         self.assertIn('budget maximal', res['message'].lower())

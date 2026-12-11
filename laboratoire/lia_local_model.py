@@ -223,7 +223,10 @@ def extraire_contraintes(prompt: str) -> dict:
             quantite_demandee_ml = 0
     elif any(k in norm for k in ('petit flacon', 'petite taille', 'small bottle', 'pocket')):
         quantite_demandee_ml = 30
-    elif any(k in norm for k in ('grand flacon', 'grande taille', 'large bottle', 'big bottle')):
+    elif not any(
+        phrase in norm
+        for phrase in ('plus gros', 'plus grand', 'plus grande contenance', 'plus volumineux', 'biggest', 'largest')
+    ) and any(k in norm for k in ('grand flacon', 'grande taille', 'large bottle', 'big bottle')):
         quantite_demandee_ml = 100
 
     # 2. Budget max FCFA (en excluant les valeurs liées à "ml" et les montants annulés)
@@ -324,7 +327,9 @@ def extraire_contraintes(prompt: str) -> dict:
             'small budget', 'low budget', 'tight budget', 'cheapest', 'affordable',
         )
     )
-    premium_cue = any(
+    premium_cue = bool(
+        re.search(r'\bplus\s+cher(?:e|es|s)?\b|\bplus\s+couteu(?:x|se|ses)\b', norm)
+    ) or any(
         phrase in norm
         for phrase in (
             'plus cher', 'le plus cher', 'plus couteux', 'le plus couteux',
@@ -343,7 +348,7 @@ def extraire_contraintes(prompt: str) -> dict:
         and not budget_max_fcfa
         and not reset_budget
     )
-    wants_largest_flacon = any(
+    wants_largest_flacon = reset_budget or premium_cue or any(
         phrase in norm
         for phrase in (
             'plus gros', 'plus grand', 'plus grande contenance',
@@ -1289,15 +1294,43 @@ def _compose_custom_perfume(
         flacon, chosen, required_ml = budget_choice
     else:
         chosen = []
-        if flacon and ranked_essences and budget <= 0:
-            blend_choice = _select_essence_blend(
-                ranked_essences,
-                round(float(flacon.contenance_ml) * 0.45, 2),
-                prefer_expensive=prefer_expensive,
-                prefer_cheap=low_budget,
-            )
-            if blend_choice:
-                chosen = blend_choice[0]
+        if ranked_essences and budget <= 0:
+            available_flacons = list(Flacon.objects.filter(actif=True))
+            in_stock_flacons = [f for f in available_flacons if (f.stock_quantite or 0) > 0]
+            if in_stock_flacons:
+                available_flacons = in_stock_flacons
+            if wanted_ml:
+                available_flacons.sort(
+                    key=lambda f: (abs(f.contenance_ml - wanted_ml), f.contenance_ml)
+                )
+            elif prefer_largest:
+                available_flacons.sort(
+                    key=lambda f: (-f.contenance_ml, float(f.prix_unitaire))
+                )
+            elif low_budget:
+                available_flacons.sort(
+                    key=lambda f: (float(f.prix_unitaire), f.contenance_ml)
+                )
+            else:
+                available_flacons.sort(
+                    key=lambda f: (abs(f.contenance_ml - 50), float(f.prix_unitaire))
+                )
+
+            for candidate_flacon in available_flacons:
+                required_ml = round(float(candidate_flacon.contenance_ml) * 0.45, 2)
+                blend_choice = _select_essence_blend(
+                    ranked_essences,
+                    required_ml,
+                    prefer_expensive=prefer_expensive,
+                    prefer_cheap=low_budget,
+                )
+                if blend_choice:
+                    flacon = candidate_flacon
+                    chosen = blend_choice[0]
+                    break
+
+            if not chosen:
+                flacon = None
 
     if not flacon or not ranked_essences:
         # Repli intelligent sur les parfums prêts à l'emploi en stock
