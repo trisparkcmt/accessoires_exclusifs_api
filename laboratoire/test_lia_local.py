@@ -381,3 +381,98 @@ class LiaLocalAPITests(APITestCase):
 
     def test_management_command_train_lia(self):
         call_command('train_lia', evaluate=True)
+
+    def test_vider_discussion_et_isolation_utilisateur(self):
+        from laboratoire.models import IAConversation, IAConversationMessage, IAConversationSummary
+
+        User = get_user_model()
+        other_user = User.objects.create_user(
+            username='client_lia_2',
+            email='client_lia_2@example.com',
+            password='password123',
+            first_name='Paul',
+            telephone='+22507000002',
+        )
+
+        conv1 = IAConversation.objects.create(client=self.user.client, session_key='sess-u1')
+        IAConversationMessage.objects.create(conversation=conv1, role='user', content='Salut Numba')
+        IAConversationMessage.objects.create(conversation=conv1, role='assistant', content='Bonjour Marie')
+        IAConversationSummary.objects.create(conversation=conv1, summary_text='Client cherche parfum')
+
+        conv2 = IAConversation.objects.create(client=other_user.client, session_key='sess-u2')
+        IAConversationMessage.objects.create(conversation=conv2, role='user', content='Message Paul')
+
+        # Anonyme -> 401 sur les deux endpoints
+        self.client.force_authenticate(user=None)
+        self.assertEqual(self.client.delete('/api/v1/lab/ia-conversations/').status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(self.client.delete('/api/v1/lab/ia-conversations/resume/').status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # User 1 vide uniquement SA discussion via DELETE /ia-conversations/
+        self.client.force_authenticate(user=self.user)
+        resp_del = self.client.delete('/api/v1/lab/ia-conversations/')
+        self.assertEqual(resp_del.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp_del.data['messages_supprimes'], 2)
+        self.assertEqual(IAConversationMessage.objects.filter(conversation__client=self.user.client).count(), 0)
+        self.assertEqual(IAConversationSummary.objects.filter(conversation__client=self.user.client).count(), 0)
+        # La discussion de other_user est intacte
+        self.assertEqual(IAConversationMessage.objects.filter(conversation__client=other_user.client).count(), 1)
+
+        # User 2 vide sa discussion via DELETE /ia-conversations/resume/ même sans summary existant (pas de 404)
+        self.client.force_authenticate(user=other_user)
+        resp_res = self.client.delete('/api/v1/lab/ia-conversations/resume/')
+        self.assertEqual(resp_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp_res.data['messages_supprimes'], 1)
+        self.assertEqual(IAConversationMessage.objects.filter(conversation__client=other_user.client).count(), 0)
+
+    @patch.dict('os.environ', {'LLM_PROVIDER': 'local'})
+    def test_persistance_budget_et_confirmation_parfum_sur_mesure(self):
+        from laboratoire.lia_local_model import recommander_local
+        from laboratoire.models import IAConversation, IAConversationMessage, IAConversationSummary
+
+        # 1. Budget insuffisant (2000 FCFA) -> doit rester en français et ne pas recommander de parfum cher
+        res1 = recommander_local("je veux un bon parfums avec un budget de 2000")
+        self.assertEqual(res1['budget_max_fcfa'], 2000)
+        self.assertEqual(res1['flacon_id'], 0)
+        self.assertEqual(res1['parfums_existants_recommandes'], [])
+        self.assertIn('2000', res1['message'])
+
+        # 2. Confirmation courte ("vas y voir") après proposition sur-mesure + persistance du budget
+        history_prop = [
+            {'role': 'user', 'content': 'je veux un bon parfums avec un budget de 2000'},
+            {
+                'role': 'assistant',
+                'content': "Aucun parfum prêt à l'emploi en stock ne correspond exactement à ce budget pour le moment, souhaitez-vous que je vous compose une création sur-mesure ?",
+            },
+        ]
+        res2 = recommander_local("vas y voir", history=history_prop, resume="Demande: budget 2000")
+        self.assertEqual(res2['parfums_existants_recommandes'], [])
+        self.assertEqual(res2['budget_max_fcfa'], 2000)
+        self.assertEqual(res2['flacon_id'], 0)
+
+        # 3. Formulation naturelle ("mas tu ma proposer de me faire un parfum person...")
+        res3 = recommander_local(
+            "mas tu ma proposer de me faire un parfum person et jai valider norh jai pas un grand budget stp",
+            history=history_prop,
+            resume="Demande: budget 2000",
+        )
+        self.assertEqual(res3['parfums_existants_recommandes'], [])
+        self.assertEqual(res3['budget_max_fcfa'], 2000)
+        self.assertEqual(res3['flacon_id'], 0)
+
+        # 4. Suite explicite ("un parfum sur mesure") en API même avec un résumé existant en DB -> budget toujours conservé !
+        conv = IAConversation.objects.create(client=self.user.client, session_key='sess-budget-persist')
+        IAConversationMessage.objects.create(conversation=conv, role='user', content='je veux un bon parfums avec un budget de 2000')
+        IAConversationMessage.objects.create(conversation=conv, role='assistant', content="Votre budget de 2000 FCFA est trop petit.")
+        IAConversationSummary.objects.create(conversation=conv, summary_text='Demandes récentes : budget max 2000 FCFA')
+
+        self.client.force_authenticate(user=self.user)
+        resp4 = self.client.post(
+            '/api/v1/lab/ia-recommandation/',
+            {'prompt': 'un parfum sur mesure'},
+            format='json',
+        )
+        self.assertEqual(resp4.status_code, status.HTTP_200_OK)
+        self.assertIsNone(resp4.data['flacon'])
+        self.assertEqual(resp4.data['essences_pre_faites'], [])
+        self.assertEqual(resp4.data['parfums_existants'], [])
+        self.assertIn('2000', resp4.data['message'])

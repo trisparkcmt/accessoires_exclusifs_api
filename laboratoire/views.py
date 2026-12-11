@@ -165,11 +165,12 @@ def ia_recommandation(request):
         return Response({"error": "Veuillez fournir un 'prompt'."}, status=status.HTTP_400_BAD_REQUEST)
 
     conversation = get_ia_conversation(request)
-    IAConversationMessage.objects.create(conversation=conversation, role='user', content=prompt)
+    user_msg = IAConversationMessage.objects.create(conversation=conversation, role='user', content=prompt)
 
     # --- Récupération du résumé et des infos client ---
-    if getattr(request.user, 'is_authenticated', False) and hasattr(request.user, 'client'):
-        client = request.user.client
+    if getattr(request.user, 'is_authenticated', False):
+        from utilisateur.models import Client
+        client, _ = Client.objects.get_or_create(user=request.user)
         prenom = (request.user.first_name or '').strip()
         nom = (request.user.last_name or '').strip()
         nom_complet = f"{prenom} {nom}".strip() or request.user.username
@@ -191,11 +192,15 @@ def ia_recommandation(request):
         summary_obj = None
         resume_existant = ''
 
-    # Fallback : si pas encore de résumé, envoyer les 6 derniers messages bruts
-    history = []
-    if not resume_existant:
-        history_qs = conversation.messages.order_by('-created_at')[:6].values('role', 'content')
-        history = list(reversed(list(history_qs)))
+    # Toujours fournir les derniers échanges précédents pour le contexte immédiat
+    # (indispensable pour les confirmations courtes comme "vas y voir", "oui" et la persistance du budget).
+    history_qs = (
+        conversation.messages
+        .exclude(id=user_msg.id)
+        .order_by('-created_at')[:8]
+        .values('role', 'content')
+    )
+    history = list(reversed(list(history_qs)))
 
     print(f"[VIEW ia_recommandation] Résumé existant: {bool(resume_existant)} ({len(resume_existant)} chars)", flush=True)
 
@@ -368,18 +373,53 @@ def ia_recommandation(request):
     return Response(response_data)
 
 
-@api_view(['GET'])
+def _clear_user_ia_discussion(user):
+    """
+    Vide complètement la discussion IA (messages + résumés + conversations)
+    de l'utilisateur connecté uniquement.
+    """
+    from utilisateur.models import Client
+
+    client, _ = Client.objects.get_or_create(user=user)
+    conversations_qs = IAConversation.objects.filter(client=client)
+    messages_count = IAConversationMessage.objects.filter(conversation__client=client).count()
+    conversations_count = conversations_qs.count()
+
+    IAConversationSummary.objects.filter(conversation__client=client).delete()
+    IAConversationMessage.objects.filter(conversation__client=client).delete()
+    conversations_qs.delete()
+
+    return {
+        'messages_supprimes': messages_count,
+        'conversations_supprimees': conversations_count,
+    }
+
+
+@api_view(['GET', 'DELETE'])
 @permission_classes([AllowAny])
 @throttle_classes([IARecommandationThrottle])
 def ia_conversations(request):
     """
-    Retourne l'historique de chat sous forme de liste plate de messages.
-    - Utilisateur connecté : tous ses messages, toutes conversations confondues.
-    - Utilisateur anonyme : messages de la session en cours uniquement.
+    GET : Retourne l'historique de chat sous forme de liste plate de messages.
+      - Utilisateur connecté : tous ses messages, toutes conversations confondues.
+      - Utilisateur anonyme : messages de la session en cours uniquement.
+    DELETE : Vide uniquement la discussion de l'utilisateur connecté.
     """
-    if getattr(request.user, 'is_authenticated', False) and hasattr(request.user, 'client'):
-        # Utilisateur connecté : on récupère tous ses messages, toutes conversations
-        client = request.user.client
+    if request.method == 'DELETE':
+        if not getattr(request.user, 'is_authenticated', False):
+            return Response(
+                {'detail': 'Authentification requise pour vider votre discussion.'},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+        stats = _clear_user_ia_discussion(request.user)
+        return Response({
+            'detail': 'Discussion vidée avec succès.',
+            **stats,
+        })
+
+    if getattr(request.user, 'is_authenticated', False):
+        from utilisateur.models import Client
+        client, _ = Client.objects.get_or_create(user=request.user)
         messages_qs = IAConversationMessage.objects.filter(
             conversation__client=client
         ).order_by('created_at').values('id', 'role', 'content', 'metadata', 'created_at')
@@ -415,45 +455,15 @@ def ia_conversations(request):
 
 
 @api_view(['DELETE'])
-@permission_classes([AllowAny])
+@permission_classes([IsAuthenticated])
 @throttle_classes([IARecommandationThrottle])
 def vider_resume(request):
     """
-    Vide le résumé IA de la conversation en cours.
-    - Utilisateur connecté : vide le résumé de sa conversation active (la plus récente).
-    - Utilisateur anonyme : vide le résumé de sa session en cours.
-    Un utilisateur ne peut vider QUE son propre résumé.
+    Vide complètement la discussion IA (messages + résumé) de l'utilisateur connecté.
+    Seul un utilisateur authentifié peut vider sa propre discussion.
     """
-    # --- Identifier la conversation à cibler ---
-    if getattr(request.user, 'is_authenticated', False) and hasattr(request.user, 'client'):
-        client = request.user.client
-        # On prend la conversation la plus récente du client (celle qu'il utilise en ce moment)
-        conversation = IAConversation.objects.filter(client=client).order_by('-updated_at').first()
-        if not conversation:
-            return Response({'detail': 'Aucune conversation trouvée pour cet utilisateur.'},
-                            status=status.HTTP_404_NOT_FOUND)
-    else:
-        # Anonyme : on cherche via la session
-        session_key = request.session.session_key
-        if not session_key:
-            return Response({'detail': 'Aucune session active. Pas de résumé à vider.'},
-                            status=status.HTTP_404_NOT_FOUND)
-        try:
-            conversation = IAConversation.objects.get(session_key=session_key)
-        except IAConversation.DoesNotExist:
-            return Response({'detail': 'Aucune conversation trouvée pour cette session.'},
-                            status=status.HTTP_404_NOT_FOUND)
-
-    # --- Vider le résumé ---
-    try:
-        summary = conversation.summary
-        ancien_resume = summary.summary_text
-        summary.summary_text = ''
-        summary.save(update_fields=['summary_text', 'updated_at'])
-        print(f"[VIDER RESUME] Résumé vidé pour conv #{conversation.id} "
-              f"(était: '{ancien_resume[:80]}...')", flush=True)
-        return Response({'detail': 'Résumé vidé avec succès. La prochaine réponse de Lia '
-                                   'se basera uniquement sur les messages récents.'})
-    except IAConversationSummary.DoesNotExist:
-        return Response({'detail': 'Aucun résumé existant pour cette conversation.'},
-                        status=status.HTTP_404_NOT_FOUND)
+    stats = _clear_user_ia_discussion(request.user)
+    return Response({
+        'detail': 'Discussion et résumé vidés avec succès.',
+        **stats,
+    })

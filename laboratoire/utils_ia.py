@@ -1363,16 +1363,21 @@ def verifier_budget_reponse(reponse_dict, prompt_utilisateur=''):
                 reponse_dict['parfums_existants_recommandes'] = []
                 reponse_dict['accessoires'] = []
                 reponse_dict['diffuseurs'] = []
+                try:
+                    from laboratoire.lia_local_model import detecter_langue
+                    _lang_ok = detecter_langue(prompt_utilisateur) == 'fr'
+                except Exception:
+                    _lang_ok = True
                 if creation_trouvee.contenance_ml == quantite_demandee:
                     reponse_dict['message'] = (
                         f"J'ai trouvé une création adaptée dans votre budget de {int(round(budget))} FCFA."
-                        if re.search(r'[éèêàùç]', prompt_utilisateur.lower())
+                        if _lang_ok
                         else f"I found a suitable creation within your budget of {int(round(budget))} FCFA."
                     )
                 else:
                     reponse_dict['message'] = (
                         f"La contenance demandée dépasse votre budget. Je peux vous proposer une création de {creation_trouvee.contenance_ml} ml pour environ {int(round(cout_creation_trouvee))} FCFA."
-                        if re.search(r'[éèêàùç]', prompt_utilisateur.lower())
+                        if _lang_ok
                         else f"The requested size exceeds your budget. I can propose a {creation_trouvee.contenance_ml} ml creation for approximately {int(round(cout_creation_trouvee))} FCFA."
                     )
                 print(
@@ -1400,16 +1405,21 @@ def verifier_budget_reponse(reponse_dict, prompt_utilisateur=''):
         reponse_dict['parfums_existants_recommandes'] = []
         reponse_dict['accessoires'] = []
         reponse_dict['diffuseurs'] = []
+        try:
+            from laboratoire.lia_local_model import detecter_langue
+            _lang_fr = detecter_langue(prompt_utilisateur) == 'fr'
+        except Exception:
+            _lang_fr = True
         if flacon_minimum is not None and minimum_cout is not None:
             reponse_dict['message'] = (
                 f"Votre budget de {int(round(budget))} FCFA est trop petit pour une création adaptée. La plus petite contenance disponible est {flacon_minimum.contenance_ml} ml, avec un coût minimum d'environ {int(round(minimum_cout))} FCFA."
-                if re.search(r'[éèêàùç]', prompt_utilisateur.lower())
+                if _lang_fr
                 else f"Your budget of {int(round(budget))} FCFA is too small for a suitable creation. The smallest available size is {flacon_minimum.contenance_ml} ml, with a minimum estimated cost of {int(round(minimum_cout))} FCFA."
             )
         else:
             reponse_dict['message'] = (
                 f"Votre budget de {int(round(budget))} FCFA ne permet pas une création disponible actuellement."
-                if re.search(r'[éèêàùç]', prompt_utilisateur.lower())
+                if _lang_fr
                 else f"Your budget of {int(round(budget))} FCFA does not allow an available creation at the moment."
             )
         reponse_dict['quantite_demandee_ml'] = 0
