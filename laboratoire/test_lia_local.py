@@ -304,12 +304,14 @@ class LiaLocalModelTests(TestCase):
             },
         ]
 
-        response = recommander_local('Un truc boisé', history=history)
+        for preference in ('Un truc boisé', 'Du boisé', 'Plutôt boisé'):
+            with self.subTest(preference=preference):
+                response = recommander_local(preference, history=history)
 
-        self.assertEqual(response['flacon_id'], 0)
-        self.assertEqual(response['essences_pre_faites'], [])
-        self.assertTrue(response['parfums_existants_recommandes'])
-        self.assertNotIn(self.parfum_sauvage.id, response['parfums_existants_recommandes'])
+                self.assertEqual(response['flacon_id'], 0)
+                self.assertEqual(response['essences_pre_faites'], [])
+                self.assertTrue(response['parfums_existants_recommandes'])
+                self.assertNotIn(self.parfum_sauvage.id, response['parfums_existants_recommandes'])
 
         exhausted_history = [
             *history[:1],
@@ -339,6 +341,41 @@ class LiaLocalModelTests(TestCase):
             history=history,
         )
         self.assertGreater(custom_response['flacon_id'], 0)
+
+    def test_request_for_another_option_does_not_repeat_rejection_acknowledgement(self):
+        history = [
+            {'role': 'user', 'content': "Je cherche un parfum prêt à l'emploi"},
+            {
+                'role': 'assistant',
+                'content': "Voici nos parfums prêts à l'emploi sélectionnés pour toi.",
+                'metadata': {
+                    '_lia_saved_proposal': {
+                        'parfums_existants_recommandes': [self.parfum_sauvage.id],
+                        'snapshot': {
+                            'parfums_existants': [
+                                {'id': self.parfum_sauvage.id, 'nom': self.parfum_sauvage.nom},
+                            ],
+                        },
+                    },
+                },
+            },
+            {'role': 'user', 'content': "Je n'aime pas ça"},
+            {
+                'role': 'assistant',
+                'content': (
+                    "Je comprends, cette sélection ne te convient pas. "
+                    "Qu'est-ce qui ne t'a pas plu : l'odeur, la marque, le prix ou le style ?"
+                ),
+            },
+        ]
+
+        response = recommander_local('Propose-moi autre chose', history=history)
+
+        self.assertNotIn('je comprends', response['message'].lower())
+        self.assertEqual(response['flacon_id'], 0)
+        self.assertEqual(response['essences_pre_faites'], [])
+        self.assertTrue(response['parfums_existants_recommandes'])
+        self.assertNotIn(self.parfum_sauvage.id, response['parfums_existants_recommandes'])
 
     def test_language_detection_and_constraint_extraction(self):
         self.assertEqual(detecter_langue("Bonjour, je veux un parfum doux"), 'fr')

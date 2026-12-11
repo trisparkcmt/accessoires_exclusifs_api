@@ -2160,6 +2160,31 @@ def _extract_saved_proposal_from_assistant_msg(msg: dict) -> tuple[str, dict | N
     return '', None
 
 
+def _is_alternative_proposal_request(prompt: str) -> bool:
+    norm = normalize_text(prompt)
+    return any(
+        phrase in norm
+        for phrase in (
+            'propose autre chose',
+            'propose moi autre chose',
+            'proposes autre chose',
+            'suggere autre chose',
+            'suggere moi autre chose',
+            'je veux autre chose',
+            'je prefere autre chose',
+            'je cherche autre chose',
+            'je voudrais autre chose',
+            'change de proposition',
+            'une autre proposition',
+            'une autre selection',
+            'something else',
+            'another option',
+            'another suggestion',
+            'suggest something else',
+        )
+    )
+
+
 def _answer_proposal_feedback(
     prompt: str,
     history: list[dict] | None,
@@ -2167,7 +2192,10 @@ def _answer_proposal_feedback(
     lang: str,
     prenom: str = '',
 ) -> dict | None:
-    if not _is_proposal_feedback(prompt, history=history, saved_proposals=saved_proposals):
+    if (
+        _is_alternative_proposal_request(prompt)
+        or not _is_proposal_feedback(prompt, history=history, saved_proposals=saved_proposals)
+    ):
         return None
 
     latest_proposal = None
@@ -2583,13 +2611,22 @@ def _enrich_query_from_context(
             'cree moi', 'fais moi un parfum', 'custom', 'bespoke',
         )
     )
+    proposal_intents = {
+        'custom': 'parfum_sur_mesure',
+        'offer_custom': 'parfum_sur_mesure',
+        'parfum_existant': 'parfum_existant',
+        'accessoire': 'accessoire',
+        'diffuseur': 'diffuseur',
+    }
+    preserved_proposal_intent = proposal_intents.get(latest_proposal_kind)
     if (
-        latest_proposal_kind == 'parfum_existant'
+        preserved_proposal_intent
         and latest_proposal_metadata
         and intent not in ('diffuseur', 'accessoire', 'salutation', 'remerciement')
         and not explicitly_requests_custom
     ):
-        intent = 'parfum_existant'
+        intent = preserved_proposal_intent
+    if intent == 'parfum_existant' and latest_proposal_metadata:
         saved_proposal = latest_proposal_metadata.get('_lia_saved_proposal')
         proposal_data = {
             **(saved_proposal if isinstance(saved_proposal, dict) else {}),
