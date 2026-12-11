@@ -617,3 +617,40 @@ class LiaLocalAPITests(APITestCase):
         # mais ré-étiqueté en 'parfum_existant' grâce à la correction suivante
         self.assertNotIn(('parfum pret toutsuite', 'parfum_sur_mesure'), samples)
         self.assertIn(('parfum pret toutsuite', 'parfum_existant'), samples)
+
+        # Une plainte sans intention corrigée ne doit pas devenir un exemple d'intention.
+        conv_bad_correction = IAConversation.objects.create(
+            client=self.user.client,
+            session_key='sess-learn-bad-correction',
+        )
+        IAConversationMessage.objects.create(
+            conversation=conv_bad_correction,
+            role='user',
+            content='je cherche un parfum floral',
+        )
+        IAConversationMessage.objects.create(
+            conversation=conv_bad_correction,
+            role='assistant',
+            content='Voici une création boisée.',
+            metadata={
+                'flacon_id': self.flacon.id,
+                'essences_pre_faites': [{'id': self.essence.id, 'quantite_ml': 22.5}],
+            },
+        )
+        IAConversationMessage.objects.create(
+            conversation=conv_bad_correction,
+            role='user',
+            content='tu t es trompe',
+        )
+        IAConversationMessage.objects.create(
+            conversation=conv_bad_correction,
+            role='assistant',
+            content='Voici une autre création.',
+            metadata={
+                'flacon_id': self.flacon.id,
+                'essences_pre_faites': [{'id': self.essence.id, 'quantite_ml': 22.5}],
+            },
+        )
+
+        samples = collect_conversation_training_samples()
+        self.assertNotIn(('tu t es trompe', 'parfum_sur_mesure'), samples)

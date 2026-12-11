@@ -487,6 +487,27 @@ def _is_user_correction_or_dissatisfaction(text: str) -> bool:
     return False
 
 
+def _is_complaint_without_corrected_intent(text: str) -> bool:
+    """Écarte les plaintes sans nouvelle intention exploitable pour l'entraînement."""
+    norm = normalize_text(text)
+    complaint_cues = (
+        'pas ca', 'c est pas ca', 'ce n est pas ca', 'tu ne comprends pas',
+        'tu comprends pas', 'tu m as pas compris', 'tu ma pas compris',
+        'tu te trompes', 'tu t es trompe', 'mauvaise reponse', 'n importe quoi',
+        'rien a voir', 'not what i', 'you misunderstood', 'wrong',
+    )
+    if not any(cue in norm for cue in complaint_cues):
+        return False
+
+    corrected_intent_cues = (
+        'je veux', 'je voulais', 'je cherche', 'je prefere', 'j ai demande',
+        'j avais demande', 'non un ', 'non une ', 'non des ', 'plutot un ',
+        'plutot une ', 'parfum deja fait', 'parfum existant', 'pret a l emploi',
+        'i want', 'i wanted', 'i asked for', 'i meant',
+    )
+    return not any(cue in norm for cue in corrected_intent_cues)
+
+
 def _infer_label_from_metadata(meta: dict | None) -> str | None:
     if not isinstance(meta, dict):
         return None
@@ -534,7 +555,11 @@ def collect_conversation_training_samples(limit: int = 300) -> list[tuple[str, s
 
         for exchanges in exchanges_by_conv.values():
             for idx, (user_text, label) in enumerate(exchanges):
-                if not label or _is_pure_greeting_message(user_text):
+                if (
+                    not label
+                    or _is_pure_greeting_message(user_text)
+                    or _is_complaint_without_corrected_intent(user_text)
+                ):
                     continue
 
                 # Vérifier si le client a corrigé ou contesté cette réponse juste au tour suivant
