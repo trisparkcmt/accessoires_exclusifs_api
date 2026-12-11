@@ -10,6 +10,16 @@ from orders.serializers import CommandeSerializer
 from utilisateur.permissions import IsSuperadminOrActiveServeuse
 
 
+def _search_all_words(query, fields):
+    search = Q()
+    for word in query.split():
+        word_match = Q()
+        for field in fields:
+            word_match |= Q(**{f'{field}__icontains': word})
+        search &= word_match
+    return search
+
+
 class POSProductSearchView(APIView):
     """
     Endpoint de recherche unifiée de produits pour le POS.
@@ -31,11 +41,7 @@ class POSProductSearchView(APIView):
                 prix_unitaire__gt=0,
             )
             if q:
-                parfums = parfums.filter(
-                    Q(nom__icontains=q) |
-                    Q(marque__icontains=q) |
-                    Q(reference_sku__icontains=q)
-                )
+                parfums = parfums.filter(_search_all_words(q, ('nom', 'marque', 'reference_sku')))
             for p in parfums[:50]:
                 prix = p.prix_promotionnel if p.prix_promotionnel is not None else p.prix_unitaire
                 if prix <= 0:
@@ -60,11 +66,7 @@ class POSProductSearchView(APIView):
                 prix_unitaire__gt=0,
             )
             if q:
-                accessoires = accessoires.filter(
-                    Q(nom__icontains=q) |
-                    Q(marque__icontains=q) |
-                    Q(reference_sku__icontains=q)
-                )
+                accessoires = accessoires.filter(_search_all_words(q, ('nom', 'marque', 'reference_sku')))
             for a in accessoires[:50]:
                 prix = a.prix_promotionnel if a.prix_promotionnel is not None else a.prix_unitaire
                 if prix <= 0:
@@ -91,10 +93,10 @@ class POSProductSearchView(APIView):
                 prix__gt=0,
             ).select_related('essence')
             if q:
-                essences = essences.filter(
-                    Q(essence__nom__icontains=q) |
-                    Q(essence__marque__icontains=q)
-                )
+                essences = essences.filter(_search_all_words(
+                    q,
+                    ('essence__nom', 'essence__marque', 'essence__code_reference'),
+                ))
             for e in essences[:50]:
                 prix = e.prix_promotionnel if e.prix_promotionnel is not None else e.prix
                 if prix <= 0:
@@ -124,11 +126,7 @@ class POSProductSearchView(APIView):
                 prix_unitaire__gt=0,
             )
             if q:
-                diffuseurs = diffuseurs.filter(
-                    Q(nom__icontains=q) |
-                    Q(marque__icontains=q) |
-                    Q(reference_sku__icontains=q)
-                )
+                diffuseurs = diffuseurs.filter(_search_all_words(q, ('nom', 'marque', 'reference_sku')))
             for d in diffuseurs[:50]:
                 prix = d.prix_promotionnel if d.prix_promotionnel is not None else d.prix_unitaire
                 if prix <= 0:

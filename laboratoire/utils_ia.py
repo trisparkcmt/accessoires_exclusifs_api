@@ -93,6 +93,40 @@ def normaliser_reponse_composition(reponse_dict):
     return reponse_dict
 
 
+def _is_direct_wellbeing_question(prompt):
+    from laboratoire.lia_local_model import normalize_text
+
+    normalized = normalize_text(prompt)
+    asks_wellbeing = bool(re.search(
+        r'\b(?:comment (?:tu|vous) vas|tu vas bien|vous allez bien|ca va|comment va ta journee)\b',
+        normalized,
+    ))
+    product_terms = {
+        'parfum', 'parfums', 'perfume', 'perfumes', 'fragrance', 'essence',
+        'essences', 'flacon', 'diffuseur', 'diffuseurs', 'accessoire',
+        'accessoires', 'vaporisateur', 'budget', 'prix', 'acheter', 'cherche',
+        'veux', 'recommande', 'recommander',
+    }
+    return asks_wellbeing and not (set(normalized.split()) & product_terms)
+
+
+def _is_dating_with_man_request(prompt):
+    from laboratoire.lia_local_model import normalize_text
+
+    normalized = normalize_text(prompt)
+    dating_phrases = (
+        'sortir avec un homme', 'sortie avec un homme', 'rendez vous avec un homme',
+        'date avec un homme', 'diner avec un homme', 'sortir avec mon copain',
+        'going out with a man', 'going on a date with a man', 'date with a man',
+        'dinner with a man', 'going out with my boyfriend',
+    )
+    has_french_dating_phrase = bool(re.search(
+        r'\b(?:sortir|sortie|rendez vous|date|diner) avec un (?:\w+ )?homme\b',
+        normalized,
+    ))
+    return has_french_dating_phrase or any(phrase in normalized for phrase in dating_phrases)
+
+
 def ajuster_composition_45_percent(reponse_dict):
     """
     Ajuste de façon 100% déterministe en Python les quantités (en ml) d'une composition sur mesure
@@ -492,7 +526,7 @@ def get_catalogue_context():
     ).values_list('essence_id', flat=True).distinct()
     essences = Essence.objects.filter(
         actif=True, prix_par_ml__gt=0, id__in=essence_ids_en_stock
-    ).values('id', 'nom', 'description_ia', 'prix_par_ml', 'categorie')
+    ).values('id', 'nom', 'description_ia', 'prix_par_ml', 'categorie', 'genre_cible')
     ingredients = Ingredient.objects.filter(actif=True).values('id', 'nom', 'prix_par_ml')
     accessoires = Accessoire.objects.filter(actif=True).values('id', 'nom', 'description_courte', 'prix_unitaire')
     flacons = Flacon.objects.filter(actif=True).values('id', 'nom', 'contenance_ml', 'prix_unitaire')
@@ -504,7 +538,7 @@ def get_catalogue_context():
         context += f"- ID: {p['id']}, Nom: {p['nom']}, Contenance: {p['contenance_ml']}ml, Prix: {p['prix_unitaire']} FCFA\n"
     context += "\n=== ESSENCES PRÉFABRIQUÉES ===\n"
     for e in essences:
-        context += f"- ID: {e['id']}, Nom: {e['nom']}, Catégorie: {e['categorie']}, Prix/ml: {e['prix_par_ml']} FCFA\n"
+        context += f"- ID: {e['id']}, Nom: {e['nom']}, Genre cible: {e['genre_cible']}, Catégorie: {e['categorie']}, Prix/ml: {e['prix_par_ml']} FCFA\n"
     context += "\n=== INGRÉDIENTS ===\n"
     for i in ingredients:
         context += f"- ID: {i['id']}, Nom: {i['nom']}, Prix/ml: {i['prix_par_ml']} FCFA\n"
@@ -1463,6 +1497,16 @@ def demander_recommandation_ia(prompt_utilisateur, history=None, client_info=Non
     else:
         print(f"[IA-RECOMMANDATION] Contexte: {len(history or [])} messages bruts (pas encore de résumé)", flush=True)
 
+    if _is_direct_wellbeing_question(prompt_utilisateur) or _is_dating_with_man_request(prompt_utilisateur):
+        from laboratoire.lia_local_model import recommander_local
+
+        return recommander_local(
+            prompt_utilisateur,
+            history=history,
+            client_info=client_info,
+            resume=resume,
+        )
+
     system_prompt = f"""Tu es un expert parfumeur et conseiller de vente pour la boutique Accessoire Exclusif.
 {contexte_client_et_historique}
 Analyse la demande du client et utilise les OUTILS (Function Calling) mis à ta disposition si tu as besoin de chercher des produits, des parfums, des essences, des flacons ou des accessoires dans notre base de données.
@@ -1471,6 +1515,7 @@ CONSIGNES STRICTES DE SELECTION ET LIMITATION DES PRODUITS (TRES IMPORTANT) :
 
 1. SI LE CLIENT DEMANDE UNE CATÉGORIE PRÉCISE :
 - Si le client demande un PARFUM, même sans dire « personnalisé » ou « sur-mesure » : propose PRIORITAIREMENT UNE SEULE création sur-mesure. Cherche les essences adaptées dans le catalogue, puis renvoie un `flacon_id` avec des `essences_pre_faites`. Ne propose AUCUN parfum existant ni accessoire/diffuseur dans cette réponse.
+- Distingue toujours le destinataire du parfum de la personne qui accompagne le client. « Je veux un parfum pour sortir avec un homme » signifie un parfum pour la cliente, pas un parfum masculin; recommande alors une composition féminine ou mixte, sauf demande explicite « pour un homme ».
 - Si le client demande spécifiquement des PARFUMS EXISTANTS / PRÊTS À L'EMPLOI : respecte uniquement cette demande exceptionnelle et propose UNIQUEMENT des parfums dans `parfums_existants_recommandes` (MAXIMUM 3). Ne propose aucune création sur-mesure, aucun accessoire ni diffuseur.
 - Si le client demande spécifiquement des ACCESSOIRES ou DIFFUSEURS : Propose UNIQUEMENT des produits dans `accessoires` ou `diffuseurs` (MAXIMUM 3 PRODUITS AU TOTAL). Ne propose AUCUN parfum et AUCUNE création sur-mesure (garde `parfums_existants_recommandes = []`, `flacon_id = 0`, `essences_pre_faites = []`).
 - Si le client demande un PARFUM PERSONNALISÉ / CRÉATION SUR-MESURE :

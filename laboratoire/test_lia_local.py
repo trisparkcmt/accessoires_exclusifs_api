@@ -154,6 +154,11 @@ class LiaLocalModelTests(TestCase):
         self.assertEqual(c['intensite'], 'forte')
         self.assertTrue(any('vanill' in x for x in c['exclusions']))
 
+        date_context = extraire_contraintes('Je veux un parfum pour sortir avec un homme')
+        self.assertEqual(date_context['genre'], 'femme')
+        explicit_male_recipient = extraire_contraintes('Je cherche un parfum pour un homme')
+        self.assertEqual(explicit_male_recipient['genre'], 'homme')
+
         # Révision de budget dans la même phrase + fautes de frappe
         c_rev = extraire_contraintes(
             "bonjor javais un budgetr de 50000 mais je ùe sui rendu copte que ca sera top beaucoup ducoup pour un budget de 20000 je veux un parfumperso"
@@ -216,6 +221,22 @@ class LiaLocalModelTests(TestCase):
         total_ml = sum(e['quantite_ml'] for e in res['essences_pre_faites'])
         self.assertAlmostEqual(total_ml, 45.0, places=2)
 
+    def test_date_with_a_man_targets_wearer_not_companion(self):
+        from laboratoire.lia_local_model import get_catalogue_context
+
+        context = get_catalogue_context()
+        constraints = extraire_contraintes('Je veux un parfum pour sortir avec un homme')
+
+        self.assertEqual(constraints['genre'], 'femme')
+        self.assertIn(f"ID: {self.essence_vanille.id}, Nom: {self.essence_vanille.nom}, Genre cible: femme", context)
+
+    def test_dating_request_selects_wearer_gender(self):
+        res = recommander_local('comment tu vas je veux un parfums pour sortir avec un hommn homme')
+        selected_ids = [item['id'] for item in res['essences_pre_faites']]
+        selected_essences = Essence.objects.filter(id__in=selected_ids)
+        self.assertTrue(selected_ids)
+        self.assertTrue(all(item.genre_cible != 'homme' for item in selected_essences))
+
     def test_explicit_existing_perfume_and_inspire_de(self):
         res = recommander_local("Je veux un parfum déjà fait inspiré de Sauvage Dior")
         valid, err = validate_ia_response_schema(res)
@@ -263,10 +284,16 @@ class LiaLocalModelTests(TestCase):
         self.assertEqual(res_fr['accessoires'], [])
         self.assertEqual(res_fr['diffuseurs'], [])
 
+        res_wellbeing = recommander_local('comment tu vas ?')
+        self.assertIn('merci de demander', res_wellbeing['message'])
+        self.assertIn('comment se passe votre journée', res_wellbeing['message'])
+        self.assertEqual(res_wellbeing['flacon_id'], 0)
+        self.assertEqual(res_wellbeing['essences_pre_faites'], [])
+
         res_en = recommander_local("I just want to chat, how is your day going?")
         self.assertEqual(res_en['flacon_id'], 0)
         self.assertEqual(res_en['essences_pre_faites'], [])
-        self.assertTrue(any(w in res_en['message'].lower() for w in ('chat', 'talk', 'wonderfully')))
+        self.assertTrue(any(w in res_en['message'].lower() for w in ('chat', 'talk', 'doing well')))
 
     def test_comparaison_deux_essences_et_deux_parfums(self):
         res_ess = recommander_local(
@@ -332,6 +359,33 @@ class LiaLocalModelTests(TestCase):
         self.assertNotIn('error', res)
         self.assertEqual(res['flacon_id'], self.flacon_50.id)
         self.assertEqual(res['essences_pre_faites'][0]['id'], self.essence_vanille.id)
+
+    @patch.dict('os.environ', {'LLM_PROVIDER': 'gemini', 'GEMINI_API_KEY': 'fake-key'})
+    @patch('google.genai.Client')
+    def test_pure_wellbeing_question_skips_external_provider(self, mock_genai):
+        res = demander_recommandation_ia('comment tu vas ?')
+
+        mock_genai.assert_not_called()
+        self.assertIn('merci de demander', res['message'])
+        self.assertEqual(res['flacon_id'], 0)
+        self.assertEqual(res['essences_pre_faites'], [])
+
+    def test_wellbeing_question_with_perfume_request_is_not_short_circuited(self):
+        from laboratoire.utils_ia import _is_direct_wellbeing_question
+
+        self.assertTrue(_is_direct_wellbeing_question('comment tu vas ?'))
+        self.assertFalse(_is_direct_wellbeing_question('comment tu vas, je veux un parfum floral'))
+
+    @patch.dict('os.environ', {'LLM_PROVIDER': 'gemini', 'GEMINI_API_KEY': 'fake-key'})
+    @patch('google.genai.Client')
+    def test_dating_request_uses_deterministic_wearer_gender(self, mock_genai):
+        res = demander_recommandation_ia('Je veux un parfum pour sortir avec un homme')
+
+        mock_genai.assert_not_called()
+        self.assertTrue(res['essences_pre_faites'])
+        selected_ids = [item['id'] for item in res['essences_pre_faites']]
+        selected_essences = Essence.objects.filter(id__in=selected_ids)
+        self.assertTrue(all(item.genre_cible != 'homme' for item in selected_essences))
 
 
 class LiaLocalAPITests(APITestCase):

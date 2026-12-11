@@ -253,15 +253,38 @@ def extraire_contraintes(prompt: str) -> dict:
         budget_candidates.sort(key=lambda item: item[0])
         budget_max_fcfa = budget_candidates[-1][1]
 
-    # 3. Genre cible
+    # 3. Genre cible: le genre d'un accompagnateur ne désigne pas le porteur du parfum.
     genre = None
     words = set(norm.split())
-    if words & {'homme', 'hommes', 'masculin', 'masculine', 'monsieur', 'mari', 'copain', 'papa', 'pere', 'garcon', 'men', 'man', 'male', 'husband', 'boyfriend'}:
+    male_recipients = (
+        'pour homme', 'pour un homme', 'pour mon mari', 'pour mon copain',
+        'for men', 'for a man', 'for my husband', 'for my boyfriend',
+    )
+    female_recipients = (
+        'pour femme', 'pour une femme', 'pour ma femme', 'pour ma copine',
+        'for women', 'for a woman', 'for my wife', 'for my girlfriend',
+    )
+    dating_a_man = (
+        'sortir avec un homme', 'sortie avec un homme', 'rendez vous avec un homme',
+        'date avec un homme', 'diner avec un homme', 'sortir avec mon copain',
+        'going out with a man', 'going on a date with a man', 'date with a man',
+        'dinner with a man', 'going out with my boyfriend',
+    )
+    if words & {'mixte', 'unisexe', 'unisex'}:
+        genre = 'mixte'
+    elif any(cue in norm for cue in female_recipients):
+        genre = 'femme'
+    elif any(cue in norm for cue in male_recipients):
+        genre = 'homme'
+    elif any(cue in norm for cue in dating_a_man) or re.search(
+        r'\b(?:sortir|sortie|rendez vous|date|diner) avec un (?:\w+ )?homme\b',
+        norm,
+    ):
+        genre = 'femme'
+    elif words & {'homme', 'hommes', 'masculin', 'masculine', 'monsieur', 'mari', 'copain', 'papa', 'pere', 'garcon', 'men', 'man', 'male', 'husband', 'boyfriend'}:
         genre = 'homme'
     elif words & {'femme', 'femmes', 'feminin', 'feminine', 'madame', 'mademoiselle', 'copine', 'epouse', 'maman', 'mere', 'fille', 'women', 'woman', 'female', 'wife', 'girlfriend'}:
         genre = 'femme'
-    elif words & {'mixte', 'unisexe', 'unisex'}:
-        genre = 'mixte'
 
     # 4. Intensité
     intensite = None
@@ -823,12 +846,12 @@ def _score_catalogue_candidates(
         # Alignement genre
         item_genre = item.get('genre_cible')
         if wanted_genre and item_genre:
+            if item_genre not in (wanted_genre, 'mixte'):
+                continue
             if item_genre == wanted_genre:
                 score += 0.55
             elif item_genre == 'mixte':
                 score += 0.20
-            else:
-                score -= 0.45
 
         # Alignement intensité
         item_intensite = item.get('intensite')
@@ -1290,11 +1313,14 @@ def _generer_reponse_discussion(prompt: str, lang: str, prenom: str = '') -> str
             else f"I am Numba AI{appel}, your virtual advisor at Accessoires Exclusifs. I am always happy to chat with you or guide you through our fragrances whenever you like!"
         )
 
-    if any(k in norm for k in ('tu vas bien', 'ca va', 'comment se passe', 'how is your day', 'how are you')):
+    if any(k in norm for k in (
+        'tu vas bien', 'vous allez bien', 'comment tu vas', 'comment vous allez',
+        'ca va', 'comment va ta journee', 'comment se passe', 'how is your day', 'how are you',
+    )):
         return (
-            f"Je vais très bien merci{appel}, et j'espère que votre journée se passe à merveille ! De quoi avez-vous envie de parler aujourd'hui ?"
+            f"Je vais bien, merci de demander{appel} ! Et vous, comment se passe votre journée ?"
             if lang == 'fr'
-            else f"I am doing wonderfully thank you{appel}, and I hope your day is going great! What would you like to talk about today?"
+            else f"I am doing well, thank you for asking{appel}! How is your day going?"
         )
 
     if any(k in norm for k in ('fatigue', 'ennuie', 'chaud', 'triste', 'tired', 'bored')):

@@ -4,7 +4,7 @@ from rest_framework.test import APITestCase
 from rest_framework import status
 from decimal import Decimal
 
-from catalogue.models import Parfum, Accessoire, ProduitFiniEssence, Essence, LotEssence
+from catalogue.models import Parfum, Accessoire, ProduitFiniEssence, Essence, LotEssence, DiffuseurParfum
 from orders.models import Commande, Facture
 from utilisateur.models import Client, Serveuse, Prestataire
 from allauth.account.models import EmailAddress
@@ -160,6 +160,29 @@ class POSTestCase(APITestCase):
         # Recherche sur un produit inactif (ne doit pas apparaître)
         response = self.client.get(self.search_url, {'q': 'Inactif'})
         self.assertEqual(len(response.data), 0)
+
+    def test_product_search_matches_words_in_any_order_and_case(self):
+        self.client.force_authenticate(user=self.serveuse_user)
+        diffuseur = DiffuseurParfum.objects.create(
+            nom='Diffuseur Bois Naturel',
+            marque='Aroma Home',
+            reference_sku='SKU-DIFF-BOIS',
+            prix_unitaire=Decimal('18000.00'),
+            stock_quantite=5,
+            actif=True,
+        )
+
+        searches = (
+            ('PARFUM   actif', 'parfum', self.parfum_actif.nom),
+            ('bracelet ACTIF', 'accessoire', self.accessoire_actif.nom),
+            ('lavande MARQUE', 'essence', f'{self.essence_base.nom_complet} - 30ml'),
+            ('naturel diffuseur', 'diffuseur', diffuseur.nom),
+        )
+        for query, product_type, expected_name in searches:
+            with self.subTest(query=query, product_type=product_type):
+                response = self.client.get(self.search_url, {'q': query, 'type': product_type})
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.assertEqual([item['nom'] for item in response.data], [expected_name])
 
     def test_commande_creer_permissions(self):
         # Client simple refusé (403)

@@ -369,3 +369,4 @@ class IALanguageDetectionTests(TestCase):
         self.assertIn("ANGLAIS", contents_sent)
         self.assertIn("FRANÇAIS", contents_sent)
         self.assertIn("propose PRIORITAIREMENT UNE SEULE création sur-mesure", contents_sent)
+        self.assertIn("la personne qui accompagne le client", contents_sent)
