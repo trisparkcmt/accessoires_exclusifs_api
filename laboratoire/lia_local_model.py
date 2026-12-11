@@ -64,6 +64,8 @@ FRENCH_CUES = {
     'salon', 'sil', 'plait', 'madame', 'monsieur', 'copine', 'copain', 'mari',
     'vas', 'voir', 'perso', 'mesure', 'valider', 'valide', 'propose', 'proposer',
     'grand', 'petit', 'petite', 'stp', 'oui', 'non', 'accord', 'moi', 'fais', 'faire',
+    'yo', 'wesh', 'cc', 'slt', 'bjr', 'bsr',
+    'fait', 'alors', 'mavait', 'mavais', 'celui', 'celle', 'redonne', 'reprends', 'remets', 'avant', 'dernier',
 }
 
 ENGLISH_CUES = {
@@ -1511,6 +1513,24 @@ def _apply_intent_guardrails(
     norm = normalize_text(prompt)
     words = set(norm.split())
 
+    # 0. Salutation courte pure ("yo", "salut", "bonjour", "hi", "hello"...) sans intention produit
+    greeting_tokens = {
+        'bonjour', 'bonsoir', 'salut', 'coucou', 'yo', 'wesh', 'cc', 'slt', 'bjr', 'bsr',
+        'hello', 'hi', 'hey', 'hola', 'morning', 'evening', 'afternoon', 'good',
+    }
+    if (
+        words
+        and len(words) <= 4
+        and bool(words & greeting_tokens)
+        and not (words & {'parfum', 'parfums', 'perfume', 'perfumes', 'fragrance', 'essence', 'essences', 'flacon', 'diffuseur', 'accessoire', 'budget', 'prix'})
+        and not constraints.get('budget_max_fcfa')
+        and not constraints.get('quantite_demandee_ml')
+    ):
+        # Laisser 'good morning' / 'yo' / 'salut' répondre chaleureusement sans recommander de produit
+        non_greeting = words - greeting_tokens - {'a', 'tous', 'tout', 'le', 'monde', 'bro', 'frere', 'mec', 'numba', 'lia', 'ia', 'ai', 'there', 'guys'}
+        if not non_greeting:
+            return 'salutation'
+
     # 1. Comparaison explicite prioritaire (même si le mot 'essence' ou 'parfum' est présent)
     has_comparaison = (
         bool(words & {'compare', 'comparer', 'comparaison', 'difference', 'versus', 'vs'})
@@ -1548,8 +1568,27 @@ def _apply_intent_guardrails(
             'custom', 'bespoke',
         ))
     )
-    has_custom_perfume_cue = bool(words & {'parfum', 'parfums', 'perfume', 'perfumes', 'fragrance', 'fragrances', 'essence', 'essences', 'flacon', 'vanille', 'vanilla', 'oud', 'musc', 'musk', 'ambre', 'amber', 'boise', 'woody', 'floral', 'frais', 'fresh', 'sucre', 'sweet', 'sauvage', 'baccarat'})
+    has_custom_perfume_cue = bool(words & {'parfum', 'parfums', 'perfume', 'perfumes', 'fragrance', 'fragrances', 'essence', 'essences', 'flacon', 'vanille', 'vanilla', 'oud', 'musc', 'musk', 'ambre', 'amber', 'boise', 'woody', 'floral', 'frais', 'fresh', 'sucre', 'sweet', 'sauvage', 'baccarat', 'sent', 'senteur', 'senteurs', 'scent', 'scents', 'odeur', 'notes'})
     has_budget_or_ml = bool(constraints.get('budget_max_fcfa') or constraints.get('quantite_demandee_ml') or constraints.get('low_budget'))
+    has_discovery_cue = any(
+        p in norm for p in (
+            'propose moi', 'suggere', 'idee cadeau', 'cadeau', 'offrir', 'surprise',
+            'bestseller', 'best seller', 'recommande', 'recommender', 'recommend', 'suggest',
+            'recommend me', 'gift',
+        )
+    )
+    has_any_product_signal = bool(
+        has_diffuseur
+        or has_accessoire
+        or has_existant
+        or has_custom_explicit
+        or has_custom_perfume_cue
+        or has_budget_or_ml
+        or has_discovery_cue
+        or constraints.get('genre')
+        or constraints.get('intensite')
+        or constraints.get('exclusions')
+    )
 
     if has_diffuseur and not has_custom_perfume_cue:
         return 'diffuseur'
@@ -1564,23 +1603,308 @@ def _apply_intent_guardrails(
     if has_accessoire and predicted_intent == 'accessoire':
         return 'accessoire'
 
-    if predicted_intent == 'parfum_existant' and not has_existant:
+    if predicted_intent == 'parfum_existant' and not has_existant and has_any_product_signal:
         return 'parfum_sur_mesure'
 
-    if predicted_intent in ('salutation', 'discussion_generale') and (has_custom_perfume_cue or has_diffuseur or has_accessoire or has_budget_or_ml):
+    # Remerciement court / accusé de réception ("merci", "ok merci", "super merci")
+    if (words & {'merci', 'thanks', 'thank', 'au revoir', 'bye', 'goodbye', 'a bientot'}) and not has_any_product_signal:
+        return 'remerciement'
+
+    if predicted_intent in ('salutation', 'discussion_generale') and has_any_product_signal:
         if has_diffuseur:
             return 'diffuseur'
         if has_accessoire:
             return 'accessoire'
         return 'parfum_sur_mesure'
 
-    if predicted_intent == 'aide_concept' and (has_custom_perfume_cue or has_budget_or_ml) and 'comment' not in words and 'how' not in words and 'paiement' not in words and 'livraison' not in words:
+    if predicted_intent == 'aide_concept' and has_any_product_signal and 'comment' not in words and 'how' not in words and 'paiement' not in words and 'livraison' not in words:
         return 'parfum_sur_mesure'
 
-    if confidence < 0.25 and (has_custom_perfume_cue or has_budget_or_ml):
+    # Si aucune intention produit/budget/parfum n'est exprimée dans un message hors-contexte
+    # (ex: "comment tu vas", "lol", "jai faim", "quoi de neuf"), ne pas forcer une vente depuis le tour précédent !
+    if (
+        predicted_intent in ('parfum_existant', 'parfum_sur_mesure', 'cadeau_decouverte', 'affinement')
+        and not has_any_product_signal
+        and not _is_affirmative_followup(norm)
+        and not _detect_proposal_recall(prompt)
+    ):
+        if confidence < 0.45 or len(words) <= 6:
+            return 'discussion_generale'
+
+    if confidence < 0.25 and has_any_product_signal:
         return 'parfum_sur_mesure'
 
     return predicted_intent
+
+
+def _detect_proposal_recall(prompt: str) -> bool:
+    """Détecte si le client demande à reprendre une proposition précédente ('que tu m'avais proposé', 'avant-dernier', etc.)."""
+    norm = normalize_text(prompt)
+    if not norm:
+        return False
+    recall_cues = (
+        'tu m as propose', 'tu ma propose', 'tu m as proposer', 'tu ma proposer',
+        'mavait propose', 'm avait propose', 'mavais propose', 'm avais propose',
+        'avait propose', 'avais propose', 'que mavait', 'que m avait', 'que tu mavais',
+        'celui que', 'celle que', 'le parfum que', 'la creation que', 'la formule que',
+        'avant dernier', 'avant derniere', 'precedent', 'precedente', 'plus haut',
+        'tout a l heure', 'remets', 'redonne', 'reprends', 'recree',
+        'earlier proposal', 'what you suggested', 'previous recommendation', 'one you proposed',
+    )
+    if any(p in norm for p in recall_cues):
+        return True
+    if any(p in norm for p in ('jai valider', 'j ai valide', 'je valide')) and (
+        'propos' in norm or 'perso' in norm or 'person' in norm or 'sur mesure' in norm or 'parfum' in norm
+    ):
+        return True
+    return False
+
+
+def _extract_saved_proposal_from_assistant_msg(msg: dict) -> tuple[str, dict | None]:
+    """
+    Analyse une réponse assistant issue de `history` (content + metadata) et retourne
+    (kind, payload_or_None) où kind vaut 'custom', 'parfum_existant', 'accessoire', 'diffuseur', 'offer_custom' ou ''.
+    """
+    meta = msg.get('metadata') or {}
+    if isinstance(meta, dict):
+        if (meta.get('flacon_id') or 0) > 0 and meta.get('essences_pre_faites'):
+            return 'custom', meta
+        if meta.get('parfums_existants_recommandes'):
+            return 'parfum_existant', meta
+        if meta.get('diffuseurs'):
+            return 'diffuseur', meta
+        if meta.get('accessoires'):
+            return 'accessoire', meta
+
+    content_norm = normalize_text(msg.get('content') or '')
+    if any(p in content_norm for p in ('creation sur mesure', 'sur mesure', 'composer une creation', 'flacon avec cette essence', 'custom fragrance', 'bespoke')):
+        if '?' in (msg.get('content') or '') or any(p in content_norm for p in ('souhaitez vous', 'voulez vous', 'would you like')):
+            return 'offer_custom', None
+    return '', None
+
+
+def _resolve_recalled_proposal(
+    prompt: str,
+    history: list[dict] | None,
+    constraints: dict,
+    lexicon: dict,
+    lang: str,
+    prenom: str = '',
+) -> dict | None:
+    """
+    Lorsque le client fait référence à une ancienne proposition ("fait alors le parfum que mavait proposer",
+    "avant-dernier parfum", etc.), remonte AU MAXIMUM sur les 3 dernières réponses de l'assistant.
+    """
+    if not history or not _detect_proposal_recall(prompt):
+        return None
+
+    norm = normalize_text(prompt)
+    words = set(norm.split())
+    wants_parfum = bool(words & {'parfum', 'parfums', 'perfume', 'perfumes', 'creation', 'formule'}) or 'sur mesure' in norm or 'perso' in norm
+    wants_diff = bool(words & {'diffuseur', 'diffuseurs', 'diffuser'})
+    wants_acc = bool(words & {'accessoire', 'accessoires', 'accessory'})
+    prefers_second_to_last = any(p in norm for p in ('avant dernier', 'avant derniere'))
+
+    # Collecter les indices des 3 dernières réponses assistant AU MAXIMUM
+    assistant_indices = [idx for idx, m in enumerate(history) if m.get('role') == 'assistant']
+    last_3_indices = list(reversed(assistant_indices))[:3]
+    if not last_3_indices:
+        return None
+
+    def _matches_requested_kind(kind: str) -> bool:
+        if not kind:
+            return False
+        if wants_parfum and not (wants_diff or wants_acc):
+            return kind in ('custom', 'offer_custom', 'parfum_existant')
+        if wants_diff and not wants_parfum:
+            return kind == 'diffuseur'
+        if wants_acc and not wants_parfum:
+            return kind == 'accessoire'
+        return True
+
+    chosen_idx = None
+    chosen_kind = ''
+    chosen_meta = None
+    candidates_found = []
+
+    for pos, h_idx in enumerate(last_3_indices):
+        kind, meta = _extract_saved_proposal_from_assistant_msg(history[h_idx])
+        if _matches_requested_kind(kind):
+            candidates_found.append((pos, h_idx, kind, meta))
+
+    if not candidates_found:
+        return None
+
+    if prefers_second_to_last:
+        # Prioriser une réponse d'index >= 1 (pas la toute dernière) si disponible dans les 3 dernières
+        non_first = [c for c in candidates_found if c[0] >= 1]
+        _, chosen_idx, chosen_kind, chosen_meta = non_first[0] if non_first else candidates_found[0]
+    else:
+        _, chosen_idx, chosen_kind, chosen_meta = candidates_found[0]
+
+    # Retrouver les messages utilisateur juste avant cette réponse assistant (avant un éventuel break)
+    associated_user_texts = []
+    for back_idx in range(chosen_idx - 1, -1, -1):
+        m = history[back_idx]
+        if m.get('role') != 'user':
+            continue
+        t_words = set(normalize_text(m.get('content') or '').split())
+        if t_words <= {'bonjour', 'bonsoir', 'salut', 'coucou', 'yo', 'wesh', 'cc', 'slt', 'bjr', 'bsr', 'hello', 'hi', 'hey', 'merci', 'thanks', 'bye'}:
+            if associated_user_texts:
+                break
+            continue
+        associated_user_texts.append(m.get('content') or '')
+        if len(associated_user_texts) >= 2:
+            break
+
+    merged_budget = constraints.get('budget_max_fcfa') or 0
+    merged_ml = constraints.get('quantite_demandee_ml') or 0
+    merged_genre = constraints.get('genre')
+    merged_intensite = constraints.get('intensite')
+    merged_low_budget = bool(constraints.get('low_budget'))
+    merged_exclusions = list(constraints.get('exclusions') or [])
+
+    for ut in associated_user_texts:
+        uc = extraire_contraintes(ut)
+        if not merged_budget and uc.get('budget_max_fcfa'):
+            merged_budget = uc['budget_max_fcfa']
+        if not merged_ml and uc.get('quantite_demandee_ml'):
+            merged_ml = uc['quantite_demandee_ml']
+        if not merged_genre and uc.get('genre'):
+            merged_genre = uc['genre']
+        if not merged_intensite and uc.get('intensite'):
+            merged_intensite = uc['intensite']
+        if not merged_low_budget and uc.get('low_budget'):
+            merged_low_budget = True
+        for ex in uc.get('exclusions') or []:
+            if ex not in merged_exclusions:
+                merged_exclusions.append(ex)
+
+    recalled_constraints = {
+        'budget_max_fcfa': merged_budget,
+        'quantite_demandee_ml': merged_ml,
+        'genre': merged_genre,
+        'intensite': merged_intensite,
+        'exclusions': merged_exclusions,
+        'low_budget': merged_low_budget,
+    }
+    combined_prompt = ' '.join(reversed(associated_user_texts)) + f" {prompt}"
+
+    prefix = f"{prenom}, " if prenom else ""
+
+    if chosen_kind == 'custom' and chosen_meta:
+        from catalogue.models import Flacon, Essence
+        from laboratoire.utils_ia import ajuster_composition_45_percent, verifier_budget_reponse
+
+        saved_flacon_id = chosen_meta.get('flacon_id') or 0
+        saved_essences = [
+            {'id': e['id'], 'quantite_ml': e.get('quantite_ml', 0)}
+            for e in (chosen_meta.get('essences_pre_faites') or [])
+            if isinstance(e, dict) and e.get('id')
+        ]
+        # Vérifier que le flacon et les essences sont toujours actifs/valides
+        flacon = Flacon.objects.filter(id=saved_flacon_id, actif=True).first()
+        ess_ids = [e['id'] for e in saved_essences]
+        ess_objs = {e.id: e for e in Essence.objects.filter(id__in=ess_ids, actif=True)}
+        if flacon and saved_essences and all(eid in ess_objs for eid in ess_ids):
+            noms_ess = ', '.join(ess_objs[eid].nom for eid in ess_ids)
+            if lang == 'fr':
+                msg = (
+                    f"{prefix}je reprends la création sur-mesure en flacon de {flacon.contenance_ml} ml "
+                    f"alliant {noms_ess} que je vous avais proposée."
+                )
+                if not prenom:
+                    msg = msg[0].upper() + msg[1:]
+            else:
+                msg = (
+                    f"{prefix}here is the {flacon.contenance_ml} ml custom creation blending {noms_ess} "
+                    f"that I proposed earlier."
+                )
+                if not prenom:
+                    msg = msg[0].upper() + msg[1:]
+
+            recalled_budget = merged_budget or int(chosen_meta.get('budget_max_fcfa') or 0)
+            recalled_ml = merged_ml or int(chosen_meta.get('quantite_demandee_ml') or flacon.contenance_ml)
+            payload = {
+                'message': msg,
+                'quantite_demandee_ml': recalled_ml,
+                'budget_max_fcfa': recalled_budget,
+                'flacon_id': flacon.id,
+                'essences_pre_faites': saved_essences,
+                'ingredients_sur_mesure': [],
+                'parfums_existants_recommandes': [],
+                'accessoires': [],
+                'diffuseurs': [],
+            }
+            payload = ajuster_composition_45_percent(payload)
+            payload = verifier_budget_reponse(payload, combined_prompt)
+            return payload
+
+    if chosen_kind == 'offer_custom':
+        return _compose_custom_perfume(
+            prompt=combined_prompt.strip(),
+            constraints=recalled_constraints,
+            lexicon=lexicon,
+            lang=lang,
+            prenom=prenom,
+        )
+
+    if chosen_kind == 'parfum_existant' and chosen_meta:
+        from catalogue.models import Parfum
+        ids = chosen_meta.get('parfums_existants_recommandes') or []
+        qs = Parfum.objects.filter(id__in=ids, actif=True, stock_quantite__gt=0)
+        if merged_budget > 0:
+            qs = qs.filter(prix_unitaire__lte=merged_budget)
+        valid_parfums = list(qs[:3])
+        if valid_parfums:
+            noms = ', '.join(p.nom for p in valid_parfums)
+            msg = (
+                f"{prefix}voici à nouveau les parfums que je vous avais proposés : {noms}."
+                if lang == 'fr'
+                else f"{prefix}here are the perfumes I recommended earlier: {noms}."
+            )
+            if not prenom:
+                msg = msg[0].upper() + msg[1:]
+            return {
+                'message': msg,
+                'quantite_demandee_ml': merged_ml,
+                'budget_max_fcfa': merged_budget,
+                'flacon_id': 0,
+                'essences_pre_faites': [],
+                'ingredients_sur_mesure': [],
+                'parfums_existants_recommandes': [p.id for p in valid_parfums],
+                'accessoires': [],
+                'diffuseurs': [],
+            }
+
+    if chosen_kind in ('diffuseur', 'accessoire') and chosen_meta:
+        from catalogue.models import DiffuseurParfum, Accessoire
+        if chosen_kind == 'diffuseur':
+            ids = chosen_meta.get('diffuseurs') or []
+            qs = DiffuseurParfum.objects.filter(id__in=ids, actif=True, stock_quantite__gt=0)
+            if merged_budget > 0:
+                qs = qs.filter(prix_unitaire__lte=merged_budget)
+            items = list(qs[:3])
+            if items:
+                noms = ', '.join(d.nom for d in items)
+                msg = f"{prefix}voici les diffuseurs que je vous avais proposés : {noms}." if lang == 'fr' else f"{prefix}here are the diffusers I proposed earlier: {noms}."
+                if not prenom:
+                    msg = msg[0].upper() + msg[1:]
+                return {**_build_empty_response(msg, budget_max_fcfa=merged_budget), 'diffuseurs': [d.id for d in items]}
+        else:
+            ids = chosen_meta.get('accessoires') or []
+            qs = Accessoire.objects.filter(id__in=ids, actif=True, stock_quantite__gt=0)
+            if merged_budget > 0:
+                qs = qs.filter(prix_unitaire__lte=merged_budget)
+            items = list(qs[:3])
+            if items:
+                noms = ', '.join(a.nom for a in items)
+                msg = f"{prefix}voici les accessoires que je vous avais proposés : {noms}." if lang == 'fr' else f"{prefix}here are the accessories I proposed earlier: {noms}."
+                if not prenom:
+                    msg = msg[0].upper() + msg[1:]
+                return {**_build_empty_response(msg, budget_max_fcfa=merged_budget), 'accessoires': [a.id for a in items]}
+
+    return None
 
 
 def _is_affirmative_followup(norm: str) -> bool:
@@ -1611,12 +1935,14 @@ def _enrich_query_from_context(
 ) -> tuple[str, str, dict]:
     """
     Préserve le contexte et les contraintes persistantes (budget, contenance, genre, préférences)
-    tout au long de la conversation, et gère les confirmations courtes ('vas y voir', 'oui', 'ok').
+    tout au long de la conversation, et gère les confirmations courtes ('vas y voir', 'oui', 'ok')
+    sans faire déborder un ancien contexte produit sur une salutation ou discussion générale.
     """
     norm = normalize_text(prompt)
     is_affirmative = _is_affirmative_followup(norm)
 
     # Extraire la dernière réponse de l'assistant (history prioritaire, sinon resume)
+    last_assistant_raw = ''
     last_assistant_norm = ''
     prev_user_texts = []
     if history:
@@ -1626,17 +1952,24 @@ def _enrich_query_from_context(
             if not content:
                 continue
             if role == 'assistant' and not last_assistant_norm:
+                last_assistant_raw = content
                 last_assistant_norm = normalize_text(content)
             elif role == 'user' and len(prev_user_texts) < 4:
                 prev_user_texts.append(content)
     if not prev_user_texts and resume:
         prev_user_texts.append(resume)
     if not last_assistant_norm and resume:
+        last_assistant_raw = resume
         last_assistant_norm = normalize_text(resume)
+
+    assistant_asked_proposal = (
+        '?' in (last_assistant_raw or '')
+        or any(p in last_assistant_norm for p in ('souhaitez vous', 'voulez vous', 'would you like', 'shall i', 'do you want'))
+    )
 
     # 1. Confirmation d'une proposition précédente de Numba AI ("vas y voir", "oui", "ok", etc.)
     confirmed_proposal = False
-    if is_affirmative and last_assistant_norm:
+    if is_affirmative and last_assistant_norm and assistant_asked_proposal:
         if any(p in last_assistant_norm for p in ('creation sur mesure', 'sur mesure', 'composer une creation', 'flacon avec cette essence', 'custom fragrance', 'bespoke', 'create a bottle')):
             intent = 'parfum_sur_mesure'
             confirmed_proposal = True
@@ -1655,9 +1988,13 @@ def _enrich_query_from_context(
         confirmed_proposal = True
 
     # Salutations / discussions simples / remerciements / FAQ / comparaisons / avis :
-    # ne pas injecter d'anciennes contraintes produit sauf s'il s'agit d'un affinement confirmé.
+    # ne jamais réinjecter d'anciens besoins parfum sur une salutation ou discussion distincte.
     if intent in ('salutation', 'remerciement', 'aide_concept', 'discussion_generale', 'comparaison', 'avis_produit') and not confirmed_proposal:
         return prompt, intent, constraints
+
+    # Si c'est un acquittement sans question en attente ("ok", "d'accord") après une recommandation déjà donnée
+    if is_affirmative and not confirmed_proposal and not assistant_asked_proposal:
+        return prompt, 'discussion_generale', constraints
 
     is_short_followup = (
         confirmed_proposal
@@ -1680,11 +2017,41 @@ def _enrich_query_from_context(
     merged_low_budget = bool(constraints.get('low_budget'))
     merged_exclusions = list(constraints.get('exclusions') or [])
 
+    def _detect_topic_kind(txt: str) -> str:
+        t_norm = normalize_text(txt)
+        t_words = set(t_norm.split())
+        if not t_words:
+            return 'neutral'
+        if t_words & {'diffuseur', 'diffuseurs', 'diffuser', 'diffusers'}:
+            return 'diffuseur'
+        if t_words & {'accessoire', 'accessoires', 'vaporisateur', 'accessory', 'accessories', 'coffret', 'pochette'}:
+            return 'accessoire'
+        if t_words & {'parfum', 'parfums', 'perfume', 'perfumes', 'fragrance', 'essence', 'essences', 'flacon'}:
+            return 'parfum'
+        if t_words <= {'bonjour', 'bonsoir', 'salut', 'coucou', 'yo', 'wesh', 'cc', 'slt', 'bjr', 'bsr', 'hello', 'hi', 'hey', 'merci', 'thanks', 'thank', 'bye', 'goodbye'}:
+            return 'break'
+        return 'neutral'
+
+    current_topic = (
+        'diffuseur' if intent == 'diffuseur'
+        else 'accessoire' if intent == 'accessoire'
+        else 'parfum' if intent in ('parfum_sur_mesure', 'parfum_existant')
+        else 'neutral'
+    )
+
+    relevant_prev_texts = []
     if constraints.get('reset_budget'):
         merged_budget = 0
         merged_low_budget = False
     else:
         for prev_txt in prev_user_texts:
+            prev_topic = _detect_topic_kind(prev_txt)
+            # Arrêter la propagation du contexte si l'utilisateur a changé de sujet ou salué entre deux demandes
+            if prev_topic == 'break':
+                break
+            if current_topic != 'neutral' and prev_topic not in ('neutral', current_topic):
+                break
+            relevant_prev_texts.append(prev_txt)
             pc = extraire_contraintes(prev_txt)
             if not merged_budget and pc.get('budget_max_fcfa'):
                 merged_budget = pc['budget_max_fcfa']
@@ -1709,7 +2076,7 @@ def _enrich_query_from_context(
         'low_budget': merged_low_budget,
     }
 
-    previous_combined = ' '.join(reversed(prev_user_texts[:2]))
+    previous_combined = ' '.join(reversed(relevant_prev_texts[:2])) if relevant_prev_texts else ''
     prev_norm = normalize_text(previous_combined)
 
     if intent == 'affinement':
@@ -1749,6 +2116,12 @@ def recommander_local(
 
     raw_intent, confidence, _ = clf.predict(prompt_utilisateur)
     intent = _apply_intent_guardrails(prompt_utilisateur, raw_intent, confidence, constraints)
+
+    recalled_response = _resolve_recalled_proposal(
+        prompt_utilisateur, history, constraints, lexicon, lang, prenom
+    )
+    if recalled_response is not None:
+        return recalled_response
 
     effective_prompt, intent, constraints = _enrich_query_from_context(
         prompt_utilisateur, intent, constraints, history, resume

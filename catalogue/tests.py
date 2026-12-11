@@ -1692,6 +1692,159 @@ class EssenceBulkImageTests(APITestCase):
                 self.assertNotEqual(resp.data['image_principale'], resp_shop.data['image_principale'])
 
 
+def creer_video_test(nom='clip.mp4', duration=2):
+    """Génère une vraie petite vidéo MP4 en mémoire avec ffmpeg pour les tests."""
+    import subprocess
+
+    with tempfile.NamedTemporaryFile(suffix='.mp4', delete=False) as tmp:
+        tmp_path = tmp.name
+    try:
+        subprocess.run(
+            [
+                'ffmpeg', '-y', '-f', 'lavfi',
+                '-i', f'color=c=blue:s=160x120:d={duration}',
+                '-pix_fmt', 'yuv420p',
+                tmp_path,
+            ],
+            check=True,
+            capture_output=True,
+        )
+        with open(tmp_path, 'rb') as fh:
+            data = fh.read()
+        return SimpleUploadedFile(nom, data, content_type='video/mp4')
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+
+class AccessoireDiffuseurVideoTests(APITestCase):
+    """Tests pour le champ video (max 5s, compression async Celery, exposition sur tous les GET)."""
+
+    def setUp(self):
+        from .models import DiffuseurParfum
+        User = get_user_model()
+        self.admin = User.objects.create_superuser(
+            username='admin_vid',
+            email='admin_vid@example.com',
+            password='AdminPassword123!',
+            telephone='+237677000001',
+        )
+        self.type_acc = TypeAccessoire.objects.create(nom='Vaporisateur Vid', actif=True)
+        self.accessoire = Accessoire.objects.create(
+            type_accessoire=self.type_acc,
+            nom='Vapo Deluxe',
+            prix_unitaire=Decimal('15000.00'),
+            stock_quantite=5,
+            actif=True,
+        )
+        self.diffuseur = DiffuseurParfum.objects.create(
+            nom='Diffuseur Zen',
+            prix_unitaire=Decimal('35000.00'),
+            stock_quantite=4,
+            actif=True,
+        )
+
+    def test_video_depassant_5_secondes_refusee(self):
+        self.client.force_authenticate(user=self.admin)
+        long_video = creer_video_test('trop_long.mp4', duration=7)
+        resp_acc = self.client.patch(
+            f'/api/v1/shop/accessoires/{self.accessoire.slug}/',
+            {'video': long_video},
+            format='multipart',
+        )
+        self.assertEqual(resp_acc.status_code, 400)
+        self.assertIn('video', resp_acc.data)
+
+        long_video_2 = creer_video_test('trop_long_diff.mp4', duration=6)
+        resp_diff = self.client.patch(
+            f'/api/v1/shop/diffuseurs/{self.diffuseur.id}/',
+            {'video': long_video_2},
+            format='multipart',
+        )
+        self.assertEqual(resp_diff.status_code, 400)
+        self.assertIn('video', resp_diff.data)
+
+    def test_video_valide_compressee_via_celery_et_retournee_sur_get(self):
+        from unittest.mock import patch
+        from .tasks import compress_model_video_async
+
+        with tempfile.TemporaryDirectory() as tmp_media:
+            with override_settings(
+                MEDIA_ROOT=tmp_media,
+                CELERY_TASK_ALWAYS_EAGER=False,
+                STORAGES={
+                    'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+                    'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
+                },
+            ):
+                from .utils import validate_short_video
+                self.client.force_authenticate(user=self.admin)
+
+                # Vérifier que validate_short_video ne ferme jamais le flux UploadedFile (indispensable pour S3)
+                probe_vid = creer_video_test('probe.mp4', duration=2)
+                validate_short_video(probe_vid)
+                self.assertFalse(probe_vid.file.closed)
+
+                # Vérifier que la tâche Celery est bien planifiée de façon asynchrone au commit
+                with self.captureOnCommitCallbacks(execute=False) as callbacks:
+                    short_acc_vid = creer_video_test('acc_ok.mp4', duration=3)
+                    resp_acc = self.client.patch(
+                        f'/api/v1/shop/accessoires/{self.accessoire.slug}/',
+                        {'video': short_acc_vid},
+                        format='multipart',
+                    )
+                    self.assertEqual(resp_acc.status_code, 200)
+                    self.assertTrue(resp_acc.data['video'])
+
+                    short_diff_vid = creer_video_test('diff_ok.mp4', duration=2)
+                    resp_diff = self.client.patch(
+                        f'/api/v1/shop/diffuseurs/{self.diffuseur.id}/',
+                        {'video': short_diff_vid},
+                        format='multipart',
+                    )
+                    self.assertEqual(resp_diff.status_code, 200)
+                    self.assertTrue(resp_diff.data['video'])
+
+                self.assertEqual(len(callbacks), 2)
+                with patch('catalogue.tasks.compress_model_video_async.delay') as mock_delay:
+                    for cb in callbacks:
+                        cb()
+                    self.assertEqual(mock_delay.call_count, 2)
+                    mock_delay.assert_any_call('catalogue', 'Accessoire', self.accessoire.pk, 'video')
+                    mock_delay.assert_any_call('catalogue', 'DiffuseurParfum', self.diffuseur.pk, 'video')
+
+                # Exécution réelle de la tâche Celery de compression sur les deux objets
+                self.assertTrue(compress_model_video_async('catalogue', 'Accessoire', self.accessoire.pk, 'video'))
+                self.assertTrue(compress_model_video_async('catalogue', 'DiffuseurParfum', self.diffuseur.pk, 'video'))
+
+                self.accessoire.refresh_from_db()
+                self.diffuseur.refresh_from_db()
+                self.assertTrue(self.accessoire.video.name.endswith('_compressed.mp4'))
+                self.assertTrue(self.diffuseur.video.name.endswith('_compressed.mp4'))
+
+                # Vérifier que la vidéo compressée est retournée sur GET public list & detail
+                self.client.force_authenticate(user=None)
+
+                r_acc_list = self.client.get('/api/v1/shop/accessoires/')
+                self.assertEqual(r_acc_list.status_code, 200)
+                acc_item = [x for x in r_acc_list.data['resultats'] if x['id'] == self.accessoire.id][0]
+                self.assertIn('_compressed.mp4', acc_item['video'])
+
+                r_acc_det = self.client.get(f'/api/v1/shop/accessoires/{self.accessoire.slug}/')
+                self.assertEqual(r_acc_det.status_code, 200)
+                self.assertIn('_compressed.mp4', r_acc_det.data['video'])
+
+                r_diff_list = self.client.get('/api/v1/shop/diffuseurs/')
+                self.assertEqual(r_diff_list.status_code, 200)
+                diff_item = [x for x in r_diff_list.data['resultats'] if x['id'] == self.diffuseur.id][0]
+                self.assertIn('_compressed.mp4', diff_item['video'])
+
+                r_diff_det = self.client.get(f'/api/v1/shop/diffuseurs/{self.diffuseur.id}/')
+                self.assertEqual(r_diff_det.status_code, 200)
+                self.assertIn('_compressed.mp4', r_diff_det.data['video'])
+
+
+
 
 
 

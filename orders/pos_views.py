@@ -69,7 +69,9 @@ class POSProductSearchView(APIView):
                 prix = a.prix_promotionnel if a.prix_promotionnel is not None else a.prix_unitaire
                 if prix <= 0:
                     continue
+                from catalogue.serializers import get_image_url
                 image_url = request.build_absolute_uri(a.image_principale.url) if a.image_principale else None
+                video_url = get_image_url(request, a.video)
                 results.append({
                     "id": a.id,
                     "type": "accessoire",
@@ -78,7 +80,8 @@ class POSProductSearchView(APIView):
                     "reference_sku": a.reference_sku or "",
                     "prix": float(prix),
                     "stock_disponible": a.stock_quantite,
-                    "image_url": image_url
+                    "image_url": image_url,
+                    "video_url": video_url,
                 })
 
         # 3. Recherche des Produits Finis Essences (actifs, en stock, prix > 0)
@@ -130,7 +133,9 @@ class POSProductSearchView(APIView):
                 prix = d.prix_promotionnel if d.prix_promotionnel is not None else d.prix_unitaire
                 if prix <= 0:
                     continue
+                from catalogue.serializers import get_image_url
                 image_url = request.build_absolute_uri(d.image_principale.url) if d.image_principale else None
+                video_url = get_image_url(request, d.video)
                 results.append({
                     "id": d.id,
                     "type": "diffuseur",
@@ -139,7 +144,8 @@ class POSProductSearchView(APIView):
                     "reference_sku": d.reference_sku or "",
                     "prix": float(prix),
                     "stock_disponible": d.stock_quantite,
-                    "image_url": image_url
+                    "image_url": image_url,
+                    "video_url": video_url,
                 })
 
         # Trier les résultats par nom

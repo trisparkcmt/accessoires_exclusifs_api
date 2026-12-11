@@ -6,7 +6,7 @@ from rest_framework import serializers
 from drf_spectacular.utils import extend_schema_field
 from drf_spectacular.types import OpenApiTypes
 from django.db import transaction
-from .utils import get_similar_products
+from .utils import get_similar_products, validate_short_video
 
 from .models import CategorieParfum, LotEssence, ProduitFiniEssence, Tag, TagParfum, TagEssence, TagAccessoire, Parfum, Essence, Accessoire, Flacon, TypeAccessoire, TypeFlacon, Favori, Ingredient, NotificationCatalogue, MouvementStock, DiffuseurParfum, EntrepriseInfo
 
@@ -32,10 +32,11 @@ class ParfumSimilaireSerializer(serializers.ModelSerializer):
 class AccessoireSimilaireSerializer(serializers.ModelSerializer):
     prix_actuel = serializers.SerializerMethodField()
     image_principale = serializers.SerializerMethodField()
+    video = serializers.SerializerMethodField()
 
     class Meta:
         model = Accessoire
-        fields = ['id', 'nom', 'slug', 'prix_actuel', 'image_principale']
+        fields = ['id', 'nom', 'slug', 'prix_actuel', 'image_principale', 'video']
 
     def get_prix_actuel(self, obj):
         prix = obj.prix_promotionnel or obj.prix_unitaire
@@ -43,6 +44,9 @@ class AccessoireSimilaireSerializer(serializers.ModelSerializer):
 
     def get_image_principale(self, obj):
         return get_image_url(self.context.get('request'), obj.image_principale)
+
+    def get_video(self, obj):
+        return get_image_url(self.context.get('request'), obj.video)
     
 
 # ============================================================
@@ -303,7 +307,7 @@ class ParfumSerializer(serializers.ModelSerializer):
         return obj.prix_promotionnel_effectif is not None
 
     def get_produits_similaires(self, obj):
-        from .utils import get_similar_products
+        from .utils import get_similar_products, validate_short_video
         from .models import Parfum
         similaires = get_similar_products(obj, Parfum, limit=6)
         return ParfumSimilaireSerializer(similaires, many=True, context=self.context).data
@@ -844,6 +848,7 @@ class AccessoireSerializer(serializers.ModelSerializer):
     image_supp_2     = serializers.ImageField(required=False, allow_null=True)
     image_supp_3     = serializers.ImageField(required=False, allow_null=True)
     image_supp_4     = serializers.ImageField(required=False, allow_null=True)
+    video            = serializers.FileField(required=False, allow_null=True, validators=[validate_short_video])
     reference_sku    = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     produits_similaires = serializers.SerializerMethodField()
     is_favori = serializers.SerializerMethodField()
@@ -866,6 +871,7 @@ class AccessoireSerializer(serializers.ModelSerializer):
             'taux_reduction', 'en_promotion',
             'stock_quantite', 'seuil_alerte_stock', 'poids_grammes',
             'image_principale', 'image_supp_1', 'image_supp_2', 'image_supp_3', 'image_supp_4',
+            'video',
             'actif', 'est_bestseller', 'est_hotseller',
             'date_creation', 'date_modification', 'produits_similaires', 'is_favori',
             'boutique',
@@ -895,6 +901,7 @@ class AccessoireSerializer(serializers.ModelSerializer):
         for i in range(1, 5):
             img_field = f'image_supp_{i}'
             representation[img_field] = get_image_url(self.context.get('request'), getattr(instance, img_field))
+        representation['video'] = get_image_url(self.context.get('request'), instance.video)
         return representation
 
     @extend_schema_field(OpenApiTypes.STR)
@@ -915,7 +922,7 @@ class AccessoireSerializer(serializers.ModelSerializer):
         return obj.prix_promotionnel_effectif is not None
 
     def get_produits_similaires(self, obj):
-        from .utils import get_similar_products
+        from .utils import get_similar_products, validate_short_video
         similaires = get_similar_products(obj, Accessoire, limit=6)
         return AccessoireSimilaireSerializer(similaires, many=True, context=self.context).data
 
@@ -993,6 +1000,7 @@ class FlaconSerializer(serializers.ModelSerializer):
     image_supp_2     = serializers.ImageField(required=False, allow_null=True)
     image_supp_3     = serializers.ImageField(required=False, allow_null=True)
     image_supp_4     = serializers.ImageField(required=False, allow_null=True)
+    video            = serializers.FileField(required=False, allow_null=True, validators=[validate_short_video])
     reference_sku    = serializers.CharField(required=False, allow_blank=True, allow_null=True)
 
     def validate_reference_sku(self, value):
@@ -1081,14 +1089,20 @@ class FavoriSerializer(serializers.ModelSerializer):
     detail_url = serializers.SerializerMethodField()
 
     inspire_de = serializers.SerializerMethodField()
+    video_produit = serializers.SerializerMethodField()
 
     class Meta:
         model = Favori
         fields = [
-            'id', 'date_ajout', 'nom_produit', 'prix_produit', 'image_produit',
+            'id', 'date_ajout', 'nom_produit', 'prix_produit', 'image_produit', 'video_produit',
             'type_produit', 'slug_produit', 'id_produit', 'produit_id', 'detail_url',
             'inspire_de'
         ]
+
+    def get_video_produit(self, obj):
+        if obj.accessoire:
+            return get_image_url(self.context.get('request'), obj.accessoire.video)
+        return None
 
     def get_inspire_de(self, obj):
         if obj.parfum:
@@ -1187,6 +1201,7 @@ class PromotionSerializer(serializers.Serializer):
     nom = serializers.CharField()
     marque = serializers.CharField(allow_blank=True)
     image_principale = serializers.CharField(allow_null=True)
+    video = serializers.CharField(allow_null=True, required=False)
     prix_original = serializers.DecimalField(max_digits=10, decimal_places=2)
     prix_promotionnel = serializers.DecimalField(max_digits=10, decimal_places=2)
     taux_reduction = serializers.FloatField()
@@ -1202,6 +1217,7 @@ class UnifiedBestsellerHotsellerSerializer(serializers.Serializer):
     nom = serializers.CharField()
     marque = serializers.CharField(allow_blank=True, allow_null=True)
     image_principale = serializers.SerializerMethodField()
+    video = serializers.SerializerMethodField()
     prix_original = serializers.DecimalField(max_digits=10, decimal_places=2)
     prix_actuel = serializers.DecimalField(max_digits=10, decimal_places=2)
     en_promotion = serializers.BooleanField()
@@ -1213,6 +1229,11 @@ class UnifiedBestsellerHotsellerSerializer(serializers.Serializer):
     def get_image_principale(self, obj):
         image_field = obj.get('image_principale_field')
         return get_image_url(self.context.get('request'), image_field)
+
+    @extend_schema_field(OpenApiTypes.STR)
+    def get_video(self, obj):
+        video_field = obj.get('video_field')
+        return get_image_url(self.context.get('request'), video_field)
 
 
 # ============================================================
@@ -1275,6 +1296,7 @@ class DiffuseurParfumSerializer(serializers.ModelSerializer):
     image_supp_2 = serializers.ImageField(required=False, allow_null=True)
     image_supp_3 = serializers.ImageField(required=False, allow_null=True)
     image_supp_4 = serializers.ImageField(required=False, allow_null=True)
+    video = serializers.FileField(required=False, allow_null=True, validators=[validate_short_video])
     reference_sku = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     produits_similaires = serializers.SerializerMethodField()
 
@@ -1292,6 +1314,7 @@ class DiffuseurParfumSerializer(serializers.ModelSerializer):
             'date_debut', 'date_fin', 'stock_quantite', 'seuil_alerte_stock',
             'materiau', 'couleur', 'dimensions', 'poids_grammes',
             'image_principale', 'image_supp_1', 'image_supp_2', 'image_supp_3', 'image_supp_4',
+            'video',
             'actif', 'est_bestseller', 'est_hotseller', 'date_creation', 'date_modification',
             # Attributs physiques/technologiques
             'type_technologie', 'capacite_reservoir_ml', 'type_alimentation',
@@ -1305,6 +1328,7 @@ class DiffuseurParfumSerializer(serializers.ModelSerializer):
         for i in range(1, 5):
             img_field = f'image_supp_{i}'
             representation[img_field] = get_image_url(self.context.get('request'), getattr(instance, img_field))
+        representation['video'] = get_image_url(self.context.get('request'), instance.video)
         return representation
 
     @extend_schema_field(OpenApiTypes.STR)
@@ -1323,10 +1347,11 @@ class DiffuseurParfumSerializer(serializers.ModelSerializer):
 class DiffuseurParfumSimilaireSerializer(serializers.ModelSerializer):
     prix_actuel = serializers.SerializerMethodField()
     image_principale = serializers.SerializerMethodField()
+    video = serializers.SerializerMethodField()
 
     class Meta:
         model = DiffuseurParfum
-        fields = ['id', 'nom', 'slug', 'prix_unitaire', 'prix_actuel', 'image_principale']
+        fields = ['id', 'nom', 'slug', 'prix_unitaire', 'prix_actuel', 'image_principale', 'video']
 
     @extend_schema_field(OpenApiTypes.STR)
     def get_prix_actuel(self, obj):
@@ -1335,6 +1360,10 @@ class DiffuseurParfumSimilaireSerializer(serializers.ModelSerializer):
     @extend_schema_field(OpenApiTypes.STR)
     def get_image_principale(self, obj):
         return get_image_url(self.context.get('request'), obj.image_principale)
+
+    @extend_schema_field(OpenApiTypes.STR)
+    def get_video(self, obj):
+        return get_image_url(self.context.get('request'), obj.video)
 
 
 class DiffuseurParfumAdminListSerializer(DiffuseurParfumSerializer):

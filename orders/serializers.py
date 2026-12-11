@@ -50,16 +50,21 @@ class LigneParfumReadSerializer(serializers.ModelSerializer):
 class LigneAccessoireReadSerializer(serializers.ModelSerializer):
     nom = serializers.CharField(source='accessoire.nom', read_only=True)
     image = serializers.SerializerMethodField()
+    video = serializers.SerializerMethodField()
     
     class Meta:
         model = PanierLigneAccessoire
-        fields = ['id', 'accessoire', 'nom', 'image', 'quantite', 'prix_unitaire_snapshot', 'sous_total']
+        fields = ['id', 'accessoire', 'nom', 'image', 'video', 'quantite', 'prix_unitaire_snapshot', 'sous_total']
 
     def get_image(self, obj):
         request = self.context.get('request')
         if obj.accessoire.image_principale:
             return request.build_absolute_uri(obj.accessoire.image_principale.url) if request else obj.accessoire.image_principale.url
         return None
+
+    def get_video(self, obj):
+        from catalogue.serializers import get_image_url
+        return get_image_url(self.context.get('request'), obj.accessoire.video) if obj.accessoire else None
 
 
 class LigneProduitFiniEssenceReadSerializer(serializers.ModelSerializer):
@@ -154,16 +159,21 @@ class LigneEssencePersonnaliseeReadSerializer(serializers.ModelSerializer):
 class LigneDiffuseurReadSerializer(serializers.ModelSerializer):
     nom = serializers.CharField(source='diffuseur.nom', read_only=True)
     image = serializers.SerializerMethodField()
+    video = serializers.SerializerMethodField()
 
     class Meta:
         model = PanierLigneDiffuseurParfum
-        fields = ['id', 'diffuseur', 'nom', 'image', 'quantite', 'prix_calcule', 'sous_total']
+        fields = ['id', 'diffuseur', 'nom', 'image', 'video', 'quantite', 'prix_calcule', 'sous_total']
 
     def get_image(self, obj):
         request = self.context.get('request')
         if obj.diffuseur and obj.diffuseur.image_principale:
             return request.build_absolute_uri(obj.diffuseur.image_principale.url) if request else obj.diffuseur.image_principale.url
         return None
+
+    def get_video(self, obj):
+        from catalogue.serializers import get_image_url
+        return get_image_url(self.context.get('request'), obj.diffuseur.video) if obj.diffuseur else None
 
 
 class PanierSerializer(serializers.ModelSerializer):
@@ -487,13 +497,18 @@ class CommandeLigneAccessoireSerializer(serializers.ModelSerializer):
     boutique_id = serializers.SerializerMethodField()
     boutique_nom = serializers.SerializerMethodField()
     boutique_details = serializers.SerializerMethodField()
+    video = serializers.SerializerMethodField()
 
     class Meta:
         model = CommandeLigneAccessoire
         fields = [
-            'id', 'accessoire', 'nom_snapshot', 'quantite', 'prix_unitaire_snapshot',
+            'id', 'accessoire', 'nom_snapshot', 'video', 'quantite', 'prix_unitaire_snapshot',
             'remise_ligne', 'sous_total', 'boutique_id', 'boutique_nom', 'boutique_details'
         ]
+
+    def get_video(self, obj):
+        from catalogue.serializers import get_image_url
+        return get_image_url(self.context.get('request'), obj.accessoire.video) if obj.accessoire else None
 
     def get_boutique_id(self, obj):
         return obj.accessoire.boutique_id if obj.accessoire and obj.accessoire.boutique_id else None
@@ -659,16 +674,21 @@ class AdminFactureSerializer(serializers.ModelSerializer):
 class CommandeLigneDiffuseurParfumSerializer(serializers.ModelSerializer):
     nom = serializers.CharField(source='nom_snapshot', read_only=True)
     image = serializers.SerializerMethodField()
+    video = serializers.SerializerMethodField()
 
     class Meta:
         model = CommandeLigneDiffuseurParfum
-        fields = ['id', 'diffuseur', 'nom', 'image', 'quantite', 'prix_unitaire_snapshot', 'sous_total']
+        fields = ['id', 'diffuseur', 'nom', 'image', 'video', 'quantite', 'prix_unitaire_snapshot', 'sous_total']
 
     def get_image(self, obj):
         request = self.context.get('request')
         if obj.diffuseur and obj.diffuseur.image_principale:
             return request.build_absolute_uri(obj.diffuseur.image_principale.url) if request else obj.diffuseur.image_principale.url
         return None
+
+    def get_video(self, obj):
+        from catalogue.serializers import get_image_url
+        return get_image_url(self.context.get('request'), obj.diffuseur.video) if obj.diffuseur else None
 
 
 class CommandeSerializer(serializers.ModelSerializer):

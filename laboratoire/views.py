@@ -197,8 +197,8 @@ def ia_recommandation(request):
     history_qs = (
         conversation.messages
         .exclude(id=user_msg.id)
-        .order_by('-created_at')[:8]
-        .values('role', 'content')
+        .order_by('-created_at')[:10]
+        .values('role', 'content', 'metadata')
     )
     history = list(reversed(list(history_qs)))
 

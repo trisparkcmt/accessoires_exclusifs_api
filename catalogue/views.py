@@ -1066,6 +1066,7 @@ class PromotionViewSet(viewsets.GenericViewSet):
             nom=accessoire.nom,
             marque=accessoire.marque,
             image=get_image_url(request, accessoire.image_principale),
+            video=get_image_url(request, accessoire.video),
             prix_original=accessoire.prix_unitaire,
             prix_promotionnel=promo,
             source=source
@@ -1088,7 +1089,7 @@ class PromotionViewSet(viewsets.GenericViewSet):
             source=produit
         )
 
-    def _build_item(self, type_article, identifiant, slug, nom, marque, image, prix_original, prix_promotionnel, source):
+    def _build_item(self, type_article, identifiant, slug, nom, marque, image, prix_original, prix_promotionnel, source, video=None):
         taux = (1.0 - float(prix_promotionnel) / float(prix_original)) * 100.0
         
         message = getattr(source, 'message_promotion', '') or ''
@@ -1102,6 +1103,7 @@ class PromotionViewSet(viewsets.GenericViewSet):
             'nom': nom,
             'marque': marque or '',
             'image_principale': image,
+            'video': video,
             'prix_original': prix_original,
             'prix_promotionnel': prix_promotionnel,
             'taux_reduction': round(float(taux), 1),
@@ -1112,6 +1114,7 @@ class PromotionViewSet(viewsets.GenericViewSet):
 
 
 def _build_sales_item(request, type_article, obj, sales_count):
+    video = None
     if type_article == 'parfum':
         nom = obj.nom
         marque = obj.marque
@@ -1125,6 +1128,7 @@ def _build_sales_item(request, type_article, obj, sales_count):
         marque = obj.marque
         slug = obj.slug
         image = obj.image_principale
+        video = obj.video
         prix_original = obj.prix_unitaire
         prix_actuel = obj.prix_actuel
         stock = obj.stock_quantite
@@ -1144,6 +1148,7 @@ def _build_sales_item(request, type_article, obj, sales_count):
         'nom': nom,
         'marque': marque or '',
         'image_principale_field': image,
+        'video_field': video,
         'prix_original': prix_original,
         'prix_actuel': prix_actuel,
         'en_promotion': prix_actuel < prix_original,

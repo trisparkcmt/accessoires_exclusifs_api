@@ -476,3 +476,96 @@ class LiaLocalAPITests(APITestCase):
         self.assertEqual(resp4.data['essences_pre_faites'], [])
         self.assertEqual(resp4.data['parfums_existants'], [])
         self.assertIn('2000', resp4.data['message'])
+
+    @patch.dict('os.environ', {'LLM_PROVIDER': 'local'})
+    def test_salutation_courte_yo_apres_demande_parfum(self):
+        from laboratoire.lia_local_model import recommander_local
+
+        history_parfum = [
+            {'role': 'user', 'content': 'je veux un parfum sur mesure'},
+            {'role': 'assistant', 'content': 'Voici une création sur-mesure en 50 ml.'},
+        ]
+        for msg in ('yo', 'ca va bien ?', 'ok cool', 'merci beaucoup'):
+            res = recommander_local(msg, history=history_parfum, resume='Client a demandé un parfum sur mesure')
+            self.assertEqual(res['flacon_id'], 0, f"Message '{msg}' ne doit pas créer un flacon")
+            self.assertEqual(res['essences_pre_faites'], [])
+            self.assertEqual(res['parfums_existants_recommandes'], [])
+
+    def test_separation_sujets_apres_salutation_et_admin_discussions(self):
+        from django.contrib import admin
+        from laboratoire.lia_local_model import recommander_local
+        from laboratoire.models import IAConversation, IAConversationMessage, IAConversationSummary
+
+        # Vérifie que les 3 tables de discussion sont bien enregistrées dans Django Admin
+        self.assertIn(IAConversation, admin.site._registry)
+        self.assertIn(IAConversationMessage, admin.site._registry)
+        self.assertIn(IAConversationSummary, admin.site._registry)
+
+        # Un 'yo' entre deux demandes coupe la propagation d'un vieux budget/sujet
+        history_split = [
+            {'role': 'user', 'content': 'je veux un parfum avec budget 2000'},
+            {'role': 'assistant', 'content': 'Votre budget est trop petit.'},
+            {'role': 'user', 'content': 'yo'},
+            {'role': 'assistant', 'content': 'Bonjour !'},
+        ]
+        res_new = recommander_local('je veux un parfum boisé', history=history_split)
+        self.assertEqual(res_new['budget_max_fcfa'], 0)
+        self.assertGreater(res_new['flacon_id'], 0)
+
+    @patch.dict('os.environ', {'LLM_PROVIDER': 'local'})
+    def test_rappel_proposition_jusqu_a_3_dernieres_reponses_max(self):
+        from laboratoire.lia_local_model import recommander_local
+        from catalogue.models import Flacon
+
+        flacon_small = Flacon.objects.create(
+            nom='Flacon 30ml Test',
+            reference_sku='FL-30-REC',
+            contenance_ml=30,
+            prix_unitaire=Decimal('1500.00'),
+            stock_quantite=5,
+            actif=True,
+        )
+
+        # Proposition exacte sauvegardée il y a 2 réponses assistant (avant "yo")
+        history_2_back = [
+            {'role': 'user', 'content': 'fais moi un parfum sur mesure 30ml jasmin'},
+            {
+                'role': 'assistant',
+                'content': 'Voici une création sur-mesure en 30 ml.',
+                'metadata': {
+                    'flacon_id': flacon_small.id,
+                    'quantite_demandee_ml': 30,
+                    'budget_max_fcfa': 0,
+                    'essences_pre_faites': [{'id': self.essence.id, 'quantite_ml': 13.5}],
+                },
+            },
+            {'role': 'user', 'content': 'yo'},
+            {'role': 'assistant', 'content': 'Bonjour Marie !'},
+        ]
+        res_recall = recommander_local('fait alors le parfum que mavait proposer', history=history_2_back)
+        self.assertEqual(res_recall['flacon_id'], flacon_small.id)
+        self.assertEqual(res_recall['essences_pre_faites'][0]['id'], self.essence.id)
+        self.assertAlmostEqual(res_recall['essences_pre_faites'][0]['quantite_ml'], 13.5, places=2)
+
+        # Au-delà des 3 dernières réponses assistant (4e réponse en arrière), on ne remonte plus cette ancienne proposition
+        history_4_back = [
+            {'role': 'user', 'content': 'fais moi un parfum 30ml'},
+            {
+                'role': 'assistant',
+                'content': 'Ancienne proposition 30 ml.',
+                'metadata': {
+                    'flacon_id': flacon_small.id,
+                    'quantite_demandee_ml': 30,
+                    'essences_pre_faites': [{'id': self.essence.id, 'quantite_ml': 13.5}],
+                },
+            },
+            {'role': 'user', 'content': 'yo'},
+            {'role': 'assistant', 'content': 'Bonjour !'},
+            {'role': 'user', 'content': 'ca va ?'},
+            {'role': 'assistant', 'content': 'Très bien merci !'},
+            {'role': 'user', 'content': 'merci'},
+            {'role': 'assistant', 'content': 'Avec plaisir !'},
+        ]
+        res_too_old = recommander_local('fait alors le parfum que mavait proposer', history=history_4_back)
+        # Ne doit pas rappeler le flacon 30ml d'il y a 4 réponses : compose avec le flacon par défaut (50ml)
+        self.assertEqual(res_too_old['flacon_id'], self.flacon.id)

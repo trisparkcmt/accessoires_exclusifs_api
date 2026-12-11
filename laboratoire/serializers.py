@@ -23,10 +23,16 @@ class FlaconLabSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 class AccessoireLabSerializer(serializers.ModelSerializer):
+    video = serializers.SerializerMethodField()
+
     class Meta:
         model = Accessoire
-        fields = ['id', 'nom', 'prix_unitaire', 'image_principale']
+        fields = ['id', 'nom', 'prix_unitaire', 'image_principale', 'video']
         read_only_fields = fields
+
+    def get_video(self, obj):
+        from catalogue.serializers import get_image_url
+        return get_image_url(self.context.get('request'), obj.video)
 
 class ParfumLabSerializer(serializers.ModelSerializer):
     class Meta:
@@ -36,14 +42,19 @@ class ParfumLabSerializer(serializers.ModelSerializer):
 
 class DiffuseurLabSerializer(serializers.ModelSerializer):
     prix_actuel = serializers.SerializerMethodField()
+    video = serializers.SerializerMethodField()
 
     class Meta:
         model = DiffuseurParfum
-        fields = ['id', 'nom', 'prix_unitaire', 'prix_promotionnel', 'prix_actuel', 'image_principale']
+        fields = ['id', 'nom', 'prix_unitaire', 'prix_promotionnel', 'prix_actuel', 'image_principale', 'video']
         read_only_fields = fields
 
     def get_prix_actuel(self, obj):
         return str(obj.prix_promotionnel if obj.prix_promotionnel is not None else obj.prix_unitaire)
+
+    def get_video(self, obj):
+        from catalogue.serializers import get_image_url
+        return get_image_url(self.context.get('request'), obj.video)
 
 class EssencePersonnaliseeLigneSerializer(serializers.ModelSerializer):
     id = serializers.IntegerField(required=False)

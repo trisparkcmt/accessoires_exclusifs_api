@@ -298,8 +298,8 @@ class ParfumAdmin(admin.ModelAdmin):
             'fields': ('prix_achat',),
             'classes': ('collapse',)
         }),
-        ('Images', {
-            'fields': ('image_principale', 'image_supp_1', 'image_supp_2', 'image_supp_3', 'image_supp_4')
+        ('Images & Vidéo', {
+            'fields': ('image_principale', 'image_supp_1', 'image_supp_2', 'image_supp_3', 'image_supp_4', 'video')
         }),
         ('Statut', {
             'fields': ('actif', 'est_nouveau', 'est_bestseller')
@@ -556,8 +556,8 @@ class AccessoireAdmin(admin.ModelAdmin):
             'fields': ('prix_achat',),
             'classes': ('collapse',)
         }),
-        ('Images', {
-            'fields': ('image_principale', 'image_supp_1', 'image_supp_2', 'image_supp_3', 'image_supp_4')
+        ('Images & Vidéo', {
+            'fields': ('image_principale', 'image_supp_1', 'image_supp_2', 'image_supp_3', 'image_supp_4', 'video')
         }),
         ('Statut', {
             'fields': ('actif',)
@@ -651,8 +651,8 @@ class FlaconAdmin(admin.ModelAdmin):
             'fields': ('prix_achat',),
             'classes': ('collapse',)
         }),
-        ('Images', {
-            'fields': ('image_principale', 'image_supp_1', 'image_supp_2', 'image_supp_3', 'image_supp_4')
+        ('Images & Vidéo', {
+            'fields': ('image_principale', 'image_supp_1', 'image_supp_2', 'image_supp_3', 'image_supp_4', 'video')
         }),
         ('Statut', {
             'fields': ('actif',)
@@ -786,8 +786,8 @@ class DiffuseurParfumAdmin(admin.ModelAdmin):
             'fields': ('prix_achat',),
             'classes': ('collapse',)
         }),
-        ('Images', {
-            'fields': ('image_principale', 'image_supp_1', 'image_supp_2', 'image_supp_3', 'image_supp_4')
+        ('Images & Vidéo', {
+            'fields': ('image_principale', 'image_supp_1', 'image_supp_2', 'image_supp_3', 'image_supp_4', 'video')
         }),
         ('Statut', {
             'fields': ('actif', 'est_bestseller', 'est_hotseller')

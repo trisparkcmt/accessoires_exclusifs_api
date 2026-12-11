@@ -2,7 +2,11 @@ from django.contrib import admin
 from django.urls import reverse
 from django.utils.html import format_html
 from django.utils.safestring import mark_safe
-from .models import ParfumPersonnalise, ParfumPersonnaliseLigne, EssencePersonnalisee, EssencePersonnaliseeLigne
+from .models import (
+    ParfumPersonnalise, ParfumPersonnaliseLigne,
+    EssencePersonnalisee, EssencePersonnaliseeLigne,
+    IAConversation, IAConversationMessage, IAConversationSummary,
+)
 
 
 class ParfumPersonnaliseLigneInline(admin.TabularInline):
@@ -152,3 +156,99 @@ class EssencePersonnaliseeAdmin(admin.ModelAdmin):
             count
         )
     voir_lignes.short_description = 'Ingrédients'
+
+
+# ============================================================
+# DISCUSSIONS IA (Numba AI / LIA) — Consultation & Purge Admin
+# ============================================================
+class IAConversationSummaryInline(admin.StackedInline):
+    model = IAConversationSummary
+    extra = 0
+    fields = ('summary_text', 'updated_at')
+    readonly_fields = ('updated_at',)
+
+
+class IAConversationMessageInline(admin.TabularInline):
+    model = IAConversationMessage
+    extra = 0
+    fields = ('role', 'content', 'created_at')
+    readonly_fields = ('created_at',)
+    ordering = ('created_at',)
+
+
+@admin.register(IAConversation)
+class IAConversationAdmin(admin.ModelAdmin):
+    list_display = ('id', 'client_info', 'session_key', 'nombre_messages', 'apercu_resume', 'updated_at')
+    list_filter = ('created_at', 'updated_at')
+    search_fields = ('client__user__email', 'client__user__username', 'client__user__first_name', 'session_key', 'messages__content')
+    readonly_fields = ('created_at', 'updated_at')
+    inlines = [IAConversationSummaryInline, IAConversationMessageInline]
+    actions = ['vider_discussions']
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).select_related('client', 'client__user', 'summary')
+
+    @admin.display(description='Client')
+    def client_info(self, obj):
+        if obj.client and obj.client.user:
+            return obj.client.user.get_full_name() or obj.client.user.email
+        return f"Anonyme ({obj.session_key})"
+
+    @admin.display(description='Messages')
+    def nombre_messages(self, obj):
+        return obj.messages.count()
+
+    @admin.display(description='Résumé')
+    def apercu_resume(self, obj):
+        try:
+            txt = obj.summary.summary_text or ''
+            return f"{txt[:70]}..." if len(txt) > 70 else (txt or '—')
+        except IAConversationSummary.DoesNotExist:
+            return '—'
+
+    @admin.action(description='Vider les discussions sélectionnées (messages + résumés)')
+    def vider_discussions(self, request, queryset):
+        conv_ids = list(queryset.values_list('id', flat=True))
+        nb_msgs, _ = IAConversationMessage.objects.filter(conversation_id__in=conv_ids).delete()
+        nb_sums, _ = IAConversationSummary.objects.filter(conversation_id__in=conv_ids).delete()
+        self.message_user(
+            request,
+            f"{len(conv_ids)} discussion(s) vidée(s) ({nb_msgs} message(s) et {nb_sums} résumé(s) supprimé(s))."
+        )
+
+
+@admin.register(IAConversationMessage)
+class IAConversationMessageAdmin(admin.ModelAdmin):
+    list_display = ('id', 'conversation', 'role', 'apercu_contenu', 'created_at')
+    list_filter = ('role', 'created_at')
+    search_fields = ('content', 'conversation__client__user__email', 'conversation__session_key')
+    readonly_fields = ('created_at',)
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).select_related('conversation', 'conversation__client', 'conversation__client__user')
+
+    @admin.display(description='Contenu')
+    def apercu_contenu(self, obj):
+        return f"{obj.content[:90]}..." if len(obj.content) > 90 else obj.content
+
+
+@admin.register(IAConversationSummary)
+class IAConversationSummaryAdmin(admin.ModelAdmin):
+    list_display = ('id', 'conversation', 'apercu_resume', 'updated_at')
+    list_filter = ('updated_at',)
+    search_fields = ('summary_text', 'conversation__client__user__email', 'conversation__session_key')
+    readonly_fields = ('updated_at',)
+    actions = ['vider_resumes']
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).select_related('conversation', 'conversation__client', 'conversation__client__user')
+
+    @admin.display(description='Résumé')
+    def apercu_resume(self, obj):
+        txt = obj.summary_text or ''
+        return f"{txt[:90]}..." if len(txt) > 90 else (txt or '—')
+
+    @admin.action(description='Vider le texte des résumés sélectionnés')
+    def vider_resumes(self, request, queryset):
+        updated = queryset.update(summary_text='')
+        self.message_user(request, f"{updated} résumé(s) vidé(s).")

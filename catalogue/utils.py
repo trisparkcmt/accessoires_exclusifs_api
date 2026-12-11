@@ -187,4 +187,225 @@ def compress_model_images(instance, image_field_names, max_dimension=1600, quali
                 image_field.save(new_content.name, new_content, save=False)
 
 
+# ============================================================
+# VALIDATION ET COMPRESSION VIDÉO (MAX 5 SECONDES)
+# ============================================================
+import json as _json
+import shutil
+import subprocess
+import tempfile
+from django.core.exceptions import ValidationError
+
+ALLOWED_VIDEO_EXTENSIONS = {'.mp4', '.mov', '.webm', '.m4v', '.avi', '.mkv', '.3gp'}
+MAX_VIDEO_DURATION_SECONDS = 5.0
+
+
+def _probe_video_file(file_path):
+    """Retourne (has_video_stream, duration_seconds) via ffprobe."""
+    ffprobe_bin = shutil.which('ffprobe')
+    if not ffprobe_bin:
+        return True, None
+    cmd = [
+        ffprobe_bin,
+        '-v', 'error',
+        '-show_entries', 'format=duration:stream=codec_type,duration',
+        '-of', 'json',
+        file_path,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    if res.returncode != 0:
+        return False, None
+    try:
+        info = _json.loads(res.stdout or '{}')
+    except Exception:
+        return False, None
+
+    streams = info.get('streams') or []
+    video_streams = [s for s in streams if s.get('codec_type') == 'video']
+    if not video_streams:
+        return False, None
+
+    raw_dur = (info.get('format') or {}).get('duration')
+    if raw_dur in (None, 'N/A', ''):
+        raw_dur = video_streams[0].get('duration')
+    try:
+        duration = float(raw_dur) if raw_dur not in (None, 'N/A', '') else None
+    except (TypeError, ValueError):
+        duration = None
+    return True, duration
+
+
+def get_video_duration_seconds(file_obj):
+    """
+    Extrait la durée (en secondes) d'un fichier vidéo uploadé ou FieldFile.
+    Lève ValidationError si le fichier n'est pas une vidéo exploitable.
+    """
+    if not file_obj:
+        return None
+
+    # Utiliser directement le chemin temporaire si disponible
+    tmp_path = None
+    if hasattr(file_obj, 'temporary_file_path'):
+        try:
+            tmp_path = file_obj.temporary_file_path()
+        except Exception:
+            tmp_path = None
+
+    if tmp_path and os.path.exists(tmp_path):
+        has_video, duration = _probe_video_file(tmp_path)
+        if not has_video:
+            raise ValidationError("Le fichier vidéo est invalide ou ne contient pas de flux vidéo.")
+        return duration
+
+    filename = getattr(file_obj, 'name', '') or 'video.mp4'
+    _, ext = os.path.splitext(os.path.basename(filename))
+    ext = ext if ext.lower() in ALLOWED_VIDEO_EXTENSIONS else '.mp4'
+
+    is_uploaded_file = isinstance(file_obj, UploadedFile)
+    opened_here = False
+    tmp_file = tempfile.NamedTemporaryFile(suffix=ext, delete=False)
+    try:
+        if not is_uploaded_file and hasattr(file_obj, 'open'):
+            try:
+                file_obj.open('rb')
+                opened_here = True
+            except Exception:
+                pass
+        if hasattr(file_obj, 'seek'):
+            try:
+                file_obj.seek(0)
+            except Exception:
+                pass
+
+        if hasattr(file_obj, 'chunks'):
+            for chunk in file_obj.chunks():
+                tmp_file.write(chunk)
+        else:
+            raw = file_obj.read()
+            if raw:
+                tmp_file.write(raw)
+        tmp_file.flush()
+        tmp_file.close()
+
+        has_video, duration = _probe_video_file(tmp_file.name)
+        if not has_video:
+            raise ValidationError("Le fichier vidéo est invalide ou ne contient pas de flux vidéo.")
+        return duration
+    finally:
+        if hasattr(file_obj, 'seek'):
+            try:
+                file_obj.seek(0)
+            except Exception:
+                pass
+        if opened_here and hasattr(file_obj, 'close'):
+            try:
+                file_obj.close()
+            except Exception:
+                pass
+        try:
+            os.unlink(tmp_file.name)
+        except OSError:
+            pass
+
+
+def validate_short_video(uploaded_file, max_duration=MAX_VIDEO_DURATION_SECONDS):
+    """
+    Valide le format et la durée maximale (<= 5 secondes) d'une vidéo uploadée.
+    """
+    if not uploaded_file or isinstance(uploaded_file, str):
+        return
+
+    filename = getattr(uploaded_file, 'name', '') or ''
+    if filename.startswith(('http://', 'https://')):
+        return
+
+    # Éviter de re-bloquer un FieldFile déjà compressé en base lors d'un full_clean() sans ré-upload
+    if not isinstance(uploaded_file, UploadedFile) and filename.lower().endswith('_compressed.mp4'):
+        return
+
+    _, ext = os.path.splitext(os.path.basename(filename))
+    content_type = (getattr(uploaded_file, 'content_type', '') or '').lower()
+    if ext and ext.lower() not in ALLOWED_VIDEO_EXTENSIONS and not content_type.startswith('video/'):
+        raise ValidationError(
+            "Format vidéo non supporté. Formats acceptés : MP4, MOV, WebM, M4V, AVI, MKV, 3GP."
+        )
+
+    duration = get_video_duration_seconds(uploaded_file)
+    if duration is None:
+        raise ValidationError("Impossible de vérifier la durée de la vidéo. Vérifiez que le fichier est valide.")
+    if duration > float(max_duration) + 0.05:
+        raise ValidationError(
+            f"La vidéo ne doit pas dépasser {int(max_duration)} secondes (durée détectée : {duration:.1f} s)."
+        )
+
+
+def compress_video_to_mp4(video_field, max_duration=MAX_VIDEO_DURATION_SECONDS):
+    """
+    Compresse une vidéo en MP4 (H.264 + AAC, max 720p, +faststart, tronquée à max_duration s)
+    et retourne un ContentFile prêt à être sauvegardé.
+    """
+    if not video_field or not getattr(video_field, 'name', None):
+        return None
+    filename = video_field.name
+    if filename.startswith(('http://', 'https://')):
+        return None
+
+    ffmpeg_bin = shutil.which('ffmpeg')
+    if not ffmpeg_bin:
+        return None
+
+    _, ext = os.path.splitext(os.path.basename(filename))
+    ext = ext if ext.lower() in ALLOWED_VIDEO_EXTENSIONS else '.mp4'
+    base_name = os.path.splitext(os.path.basename(filename))[0] or 'video'
+    if base_name.endswith('_compressed'):
+        return None
+
+    in_tmp = tempfile.NamedTemporaryFile(suffix=ext, delete=False)
+    out_tmp = tempfile.NamedTemporaryFile(suffix='.mp4', delete=False)
+    out_tmp.close()
+
+    try:
+        video_field.open('rb')
+        try:
+            while True:
+                chunk = video_field.read(65536)
+                if not chunk:
+                    break
+                in_tmp.write(chunk)
+        finally:
+            video_field.close()
+        in_tmp.flush()
+        in_tmp.close()
+
+        cmd = [
+            ffmpeg_bin,
+            '-y',
+            '-i', in_tmp.name,
+            '-t', str(float(max_duration)),
+            '-vf', "scale='min(720,iw)':-2",
+            '-c:v', 'libx264',
+            '-preset', 'fast',
+            '-crf', '28',
+            '-pix_fmt', 'yuv420p',
+            '-movflags', '+faststart',
+            '-c:a', 'aac',
+            '-b:a', '96k',
+            out_tmp.name,
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if res.returncode != 0 or not os.path.exists(out_tmp.name) or os.path.getsize(out_tmp.name) == 0:
+            return None
+
+        with open(out_tmp.name, 'rb') as fh:
+            compressed_bytes = fh.read()
+        return ContentFile(compressed_bytes, name=f"{base_name}_compressed.mp4")
+    finally:
+        for p in (in_tmp.name, out_tmp.name):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
+
 

@@ -783,5 +783,67 @@ def compresser_images_type_flacon(sender, instance, **kwargs):
     compress_model_images(instance, ['image'])
 
 
+# ============================================================
+# COMPRESSION VIDÉO ASYNCHRONE VIA CELERY (ACCESSOIRES & DIFFUSEURS)
+# ============================================================
+def _capturer_ancienne_video(model_cls, instance):
+    if instance.pk:
+        try:
+            ancien = model_cls.objects.only('video').get(pk=instance.pk)
+            instance._ancien_video_name = ancien.video.name if ancien.video else ''
+        except model_cls.DoesNotExist:
+            instance._ancien_video_name = ''
+    else:
+        instance._ancien_video_name = ''
+
+
+def _planifier_compression_video(instance):
+    video_name = instance.video.name if getattr(instance, 'video', None) else ''
+    ancien_name = getattr(instance, '_ancien_video_name', '') or ''
+    if (
+        not video_name
+        or video_name == ancien_name
+        or video_name.startswith(('http://', 'https://'))
+        or video_name.lower().endswith('_compressed.mp4')
+    ):
+        return
+
+    model_name = instance.__class__.__name__
+    instance_id = instance.pk
+
+    def _enqueue():
+        try:
+            from .tasks import compress_model_video_async
+            compress_model_video_async.delay('catalogue', model_name, instance_id, 'video')
+        except Exception as exc:
+            logger.warning(f"[CELERY VIDEO] Impossible de planifier la compression pour {model_name} #{instance_id}: {exc}")
+
+    if getattr(settings, 'CELERY_TASK_ALWAYS_EAGER', False):
+        _enqueue()
+    else:
+        transaction.on_commit(_enqueue)
+
+
+@receiver(pre_save, sender=Accessoire)
+def capturer_ancienne_video_accessoire(sender, instance, **kwargs):
+    _capturer_ancienne_video(Accessoire, instance)
+
+
+@receiver(post_save, sender=Accessoire)
+def compresser_video_accessoire_async(sender, instance, **kwargs):
+    _planifier_compression_video(instance)
+
+
+@receiver(pre_save, sender=DiffuseurParfum)
+def capturer_ancienne_video_diffuseur(sender, instance, **kwargs):
+    _capturer_ancienne_video(DiffuseurParfum, instance)
+
+
+@receiver(post_save, sender=DiffuseurParfum)
+def compresser_video_diffuseur_async(sender, instance, **kwargs):
+    _planifier_compression_video(instance)
+
+
+
 
 

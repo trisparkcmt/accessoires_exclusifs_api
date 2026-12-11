@@ -32,6 +32,13 @@ def upload_to_accessoire(instance, filename):
  
 def upload_to_accessoire_galerie(instance, filename):
     return f'accessoires/{instance.slug}/galerie/{filename}'
+
+def upload_to_accessoire_video(instance, filename):
+    import os
+    import uuid
+    ext = os.path.splitext(filename)[1].lower() or '.mp4'
+    suffix = '_compressed' if os.path.splitext(filename)[0].endswith('_compressed') else ''
+    return f'accessoires/{instance.slug}/videos/{uuid.uuid4().hex}{suffix}{ext}'
  
 def upload_to_flacon(instance, filename):
     return f'flacons/{instance.reference_sku}/{filename}'
@@ -772,6 +779,11 @@ class Accessoire(models.Model):
     image_supp_2 = models.ImageField(upload_to=upload_to_accessoire_galerie, blank=True, null=True, help_text="Image supplémentaire 2")
     image_supp_3 = models.ImageField(upload_to=upload_to_accessoire_galerie, blank=True, null=True, help_text="Image supplémentaire 3")
     image_supp_4 = models.ImageField(upload_to=upload_to_accessoire_galerie, blank=True, null=True, help_text="Image supplémentaire 4")
+    video = models.FileField(
+        upload_to=upload_to_accessoire_video,
+        blank=True, null=True,
+        help_text="Vidéo de présentation de l'accessoire (max 5 secondes)"
+    )
     poids_grammes = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
     actif = models.BooleanField(default=True)
     date_creation = models.DateTimeField(auto_now_add=True)
@@ -1019,6 +1031,13 @@ def upload_to_diffuseur_galerie(instance, filename):
     new_filename = f"{uuid.uuid4().hex}.{ext}"
     return os.path.join('diffuseurs/galerie', new_filename)
 
+def upload_to_diffuseur_video(instance, filename):
+    import os
+    import uuid
+    ext = os.path.splitext(filename)[1].lower() or '.mp4'
+    suffix = '_compressed' if os.path.splitext(filename)[0].endswith('_compressed') else ''
+    return os.path.join('diffuseurs/videos', f"{uuid.uuid4().hex}{suffix}{ext}")
+
 class DiffuseurParfum(models.Model):
     TECHNOLOGIE_CHOICES = [
         ('nebulisation', 'Nébulisation'),
@@ -1058,6 +1077,11 @@ class DiffuseurParfum(models.Model):
     image_supp_2 = models.ImageField(upload_to=upload_to_diffuseur_galerie, blank=True, null=True, help_text="Image supplémentaire 2")
     image_supp_3 = models.ImageField(upload_to=upload_to_diffuseur_galerie, blank=True, null=True, help_text="Image supplémentaire 3")
     image_supp_4 = models.ImageField(upload_to=upload_to_diffuseur_galerie, blank=True, null=True, help_text="Image supplémentaire 4")
+    video = models.FileField(
+        upload_to=upload_to_diffuseur_video,
+        blank=True, null=True,
+        help_text="Vidéo de présentation du diffuseur (max 5 secondes)"
+    )
     actif = models.BooleanField(default=True)
     date_creation = models.DateTimeField(auto_now_add=True)
     date_modification = models.DateTimeField(auto_now=True)
