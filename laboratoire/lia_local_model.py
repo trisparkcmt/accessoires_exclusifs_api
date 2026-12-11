@@ -2562,6 +2562,45 @@ def _enrich_query_from_context(
         last_assistant_raw = resume
         last_assistant_norm = normalize_text(resume)
 
+    is_refining_rejected_selection = any(
+        phrase in last_assistant_norm
+        for phrase in ('qu est ce qui ne t a pas plu', 'what did you dislike')
+    )
+    latest_proposal_kind = ''
+    latest_proposal_metadata = None
+    if is_refining_rejected_selection:
+        for msg in reversed(history or []):
+            if msg.get('role') != 'assistant':
+                continue
+            latest_proposal_kind, latest_proposal_metadata = _extract_saved_proposal_from_assistant_msg(msg)
+            if latest_proposal_kind:
+                break
+
+    explicitly_requests_custom = any(
+        phrase in norm
+        for phrase in (
+            'sur mesure', 'personnalise', 'personnalisee', 'creation', 'compose moi',
+            'cree moi', 'fais moi un parfum', 'custom', 'bespoke',
+        )
+    )
+    if (
+        latest_proposal_kind == 'parfum_existant'
+        and latest_proposal_metadata
+        and intent not in ('diffuseur', 'accessoire', 'salutation', 'remerciement')
+        and not explicitly_requests_custom
+    ):
+        intent = 'parfum_existant'
+        saved_proposal = latest_proposal_metadata.get('_lia_saved_proposal')
+        proposal_data = {
+            **(saved_proposal if isinstance(saved_proposal, dict) else {}),
+            **latest_proposal_metadata,
+        }
+        excluded_ids = proposal_data.get('parfums_existants_recommandes') or []
+        constraints['excluded_parfum_ids'] = [
+            item.get('id') if isinstance(item, dict) else item
+            for item in excluded_ids
+        ]
+
     assistant_asked_proposal = (
         '?' in (last_assistant_raw or '')
         or any(p in last_assistant_norm for p in ('souhaitez vous', 'voulez vous', 'would you like', 'shall i', 'do you want'))
@@ -2757,6 +2796,7 @@ def _enrich_query_from_context(
         'intensite': merged_intensite,
         'exclusions': merged_exclusions,
         'low_budget': merged_low_budget,
+        'excluded_parfum_ids': constraints.get('excluded_parfum_ids', []),
     }
 
     previous_combined = ' '.join(reversed(relevant_prev_texts[:2])) if relevant_prev_texts else ''
@@ -3014,7 +3054,12 @@ def recommander_local(
 
     # 4. Parfums existants prêts à l'emploi (explicitement demandés)
     if intent == 'parfum_existant':
-        candidates = _build_parfum_candidates(budget_max=budget)
+        excluded_ids = {str(item) for item in constraints.get('excluded_parfum_ids', [])}
+        candidates = [
+            candidate
+            for candidate in _build_parfum_candidates(budget_max=budget)
+            if str(candidate['id']) not in excluded_ids
+        ]
         if wanted_ml > 0:
             exact_ml = [c for c in candidates if c['contenance_ml'] == wanted_ml]
             if exact_ml:
@@ -3039,9 +3084,20 @@ def recommander_local(
                 'diffuseurs': [],
             }
         msg = (
-            "Aucun parfum prêt à l'emploi en stock ne correspond exactement à ce budget pour le moment, souhaitez-vous que je vous compose une création sur-mesure ?"
+            (
+                "Je reste sur les parfums prêts à l'emploi et j'écarte ceux que je t'ai déjà proposés. "
+                "Je n'ai pas trouvé d'autre référence qui corresponde à ta demande pour le moment. "
+                "Veux-tu que j'élargisse la sélection ?"
+                if excluded_ids
+                else "Aucun parfum prêt à l'emploi en stock ne correspond exactement à ce budget pour le moment, souhaitez-vous que je vous compose une création sur-mesure ?"
+            )
             if lang == 'fr'
-            else "No ready-to-wear perfume in stock currently matches this budget; would you like me to craft a custom fragrance instead?"
+            else (
+                "I will stick to ready-to-wear perfumes and exclude the ones I already suggested. "
+                "I could not find another match just now. Would you like me to broaden the selection?"
+                if excluded_ids
+                else "No ready-to-wear perfume in stock currently matches this budget; would you like me to craft a custom fragrance instead?"
+            )
         )
         return {
             'message': msg,

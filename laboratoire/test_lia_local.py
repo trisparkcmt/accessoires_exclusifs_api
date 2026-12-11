@@ -277,6 +277,69 @@ class LiaLocalModelTests(TestCase):
         self.assertFalse(_is_proposal_feedback("Je n'aime pas la pluie"))
         self.assertFalse(_is_proposal_feedback("Ça ne me plaît pas"))
 
+    def test_preference_after_rejecting_ready_made_perfumes_stays_in_catalogue(self):
+        history = [
+            {'role': 'user', 'content': "Je cherche un parfum prêt à l'emploi"},
+            {
+                'role': 'assistant',
+                'content': "Voici nos parfums prêts à l'emploi sélectionnés pour toi.",
+                'metadata': {
+                    '_lia_saved_proposal': {
+                        'parfums_existants_recommandes': [self.parfum_sauvage.id],
+                        'snapshot': {
+                            'parfums_existants': [
+                                {'id': self.parfum_sauvage.id, 'nom': self.parfum_sauvage.nom},
+                            ],
+                        },
+                    },
+                },
+            },
+            {'role': 'user', 'content': "Je n'aime pas trop ça"},
+            {
+                'role': 'assistant',
+                'content': (
+                    "Je comprends, cette sélection ne te convient pas. "
+                    "Qu'est-ce qui ne t'a pas plu : l'odeur, la marque, le prix ou le style ?"
+                ),
+            },
+        ]
+
+        response = recommander_local('Un truc boisé', history=history)
+
+        self.assertEqual(response['flacon_id'], 0)
+        self.assertEqual(response['essences_pre_faites'], [])
+        self.assertTrue(response['parfums_existants_recommandes'])
+        self.assertNotIn(self.parfum_sauvage.id, response['parfums_existants_recommandes'])
+
+        exhausted_history = [
+            *history[:1],
+            {
+                **history[1],
+                'metadata': {
+                    '_lia_saved_proposal': {
+                        'parfums_existants_recommandes': [
+                            self.parfum_sauvage.id,
+                            self.parfum_rose.id,
+                        ],
+                    },
+                },
+            },
+            *history[2:],
+        ]
+        no_alternative_response = recommander_local('Un truc boisé', history=exhausted_history)
+
+        self.assertEqual(no_alternative_response['flacon_id'], 0)
+        self.assertEqual(no_alternative_response['essences_pre_faites'], [])
+        self.assertEqual(no_alternative_response['parfums_existants_recommandes'], [])
+        self.assertIn("parfums prêts à l'emploi", no_alternative_response['message'])
+        self.assertNotIn("sur-mesure", no_alternative_response['message'])
+
+        custom_response = recommander_local(
+            'Je veux une création sur mesure boisée',
+            history=history,
+        )
+        self.assertGreater(custom_response['flacon_id'], 0)
+
     def test_language_detection_and_constraint_extraction(self):
         self.assertEqual(detecter_langue("Bonjour, je veux un parfum doux"), 'fr')
         self.assertEqual(detecter_langue("Hello, I want a sweet vanilla perfume"), 'en')
