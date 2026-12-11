@@ -2010,8 +2010,16 @@ def _detect_proposal_recall(prompt: str) -> bool:
         'celui que', 'celle que', 'le parfum que', 'la creation que', 'la formule que',
         'avant dernier', 'avant derniere', 'precedent', 'precedente', 'plus haut',
         'tout a l heure', 'remets', 'redonne', 'reprends', 'recree',
+        'as tu acces a la derniere composition', 'tu as acces a la derniere composition',
+        'tu n as pas acces a la derniere composition', 'tu nas pas acces a la derniere composition',
+        'composition que tu m as faite', 'composition que tu ma faite',
+        'formule que tu m as faite', 'formule que tu ma faite',
+        'derniere composition proposee', 'derniere formule proposee',
+        'retrouver ma composition', 'retrouve la composition',
         'earlier proposal', 'what you suggested', 'previous recommendation', 'one you proposed',
     )
+    if any(p in norm for p in ("j aime pas", "j aime plus", "je n aime pas", "je n aime plus", "pas ce que tu")):
+        return False
     if any(p in norm for p in recall_cues):
         return True
     if any(p in norm for p in ('jai valider', 'j ai valide', 'je valide')) and (
@@ -2028,6 +2036,9 @@ def _extract_saved_proposal_from_assistant_msg(msg: dict) -> tuple[str, dict | N
     """
     meta = msg.get('metadata') or {}
     if isinstance(meta, dict):
+        stored_proposal = meta.get('_lia_saved_proposal')
+        if isinstance(stored_proposal, dict):
+            meta = {**stored_proposal, **meta}
         if (meta.get('flacon_id') or 0) > 0 and meta.get('essences_pre_faites'):
             return 'custom', meta
         if meta.get('parfums_existants_recommandes'):
@@ -2051,13 +2062,19 @@ def _resolve_recalled_proposal(
     lexicon: dict,
     lang: str,
     prenom: str = '',
+    saved_proposals: list[dict] | None = None,
 ) -> dict | None:
-    """
-    Lorsque le client fait référence à une ancienne proposition ("fait alors le parfum que mavait proposer",
-    "avant-dernier parfum", etc.), remonte AU MAXIMUM sur les 3 dernières réponses de l'assistant.
-    """
-    if not history or not _detect_proposal_recall(prompt):
+    """Retrouve une proposition archivée quand le client la réclame explicitement."""
+    if not (history or saved_proposals) or not _detect_proposal_recall(prompt):
         return None
+
+    proposal_history = list(history or [])
+    for proposal in saved_proposals or []:
+        proposal_history.append({
+            'role': 'assistant',
+            'content': proposal.get('content', ''),
+            'metadata': proposal.get('metadata') or {},
+        })
 
     norm = normalize_text(prompt)
     words = set(norm.split())
@@ -2066,10 +2083,20 @@ def _resolve_recalled_proposal(
     wants_acc = bool(words & {'accessoire', 'accessoires', 'accessory'})
     prefers_second_to_last = any(p in norm for p in ('avant dernier', 'avant derniere'))
 
-    # Collecter les indices des 3 dernières réponses assistant AU MAXIMUM
-    assistant_indices = [idx for idx, m in enumerate(history) if m.get('role') == 'assistant']
-    last_3_indices = list(reversed(assistant_indices))[:3]
-    if not last_3_indices:
+    # Les propositions archivées restent consultables même après de nombreux échanges.
+    if saved_proposals:
+        assistant_indices = list(range(len(history or []), len(proposal_history)))
+    else:
+        assistant_indices = [
+            idx for idx, message in enumerate(proposal_history)
+            if message.get('role') == 'assistant'
+        ]
+    proposal_indices = (
+        list(reversed(assistant_indices))
+        if saved_proposals
+        else list(reversed(assistant_indices))[:3]
+    )
+    if not proposal_indices:
         return None
 
     def _matches_requested_kind(kind: str) -> bool:
@@ -2088,8 +2115,8 @@ def _resolve_recalled_proposal(
     chosen_meta = None
     candidates_found = []
 
-    for pos, h_idx in enumerate(last_3_indices):
-        kind, meta = _extract_saved_proposal_from_assistant_msg(history[h_idx])
+    for pos, h_idx in enumerate(proposal_indices):
+        kind, meta = _extract_saved_proposal_from_assistant_msg(proposal_history[h_idx])
         if _matches_requested_kind(kind):
             candidates_found.append((pos, h_idx, kind, meta))
 
@@ -2105,8 +2132,11 @@ def _resolve_recalled_proposal(
 
     # Retrouver les messages utilisateur juste avant cette réponse assistant (avant un éventuel break)
     associated_user_texts = []
-    for back_idx in range(chosen_idx - 1, -1, -1):
-        m = history[back_idx]
+    saved_prompt = (chosen_meta or {}).get('_lia_request_prompt')
+    if saved_prompt:
+        associated_user_texts.append(saved_prompt)
+    for back_idx in range(min(chosen_idx, len(history or [])) - 1, -1, -1):
+        m = (history or [])[back_idx]
         if m.get('role') != 'user':
             continue
         t_words = set(normalize_text(m.get('content') or '').split())
@@ -2626,6 +2656,7 @@ def recommander_local(
     history: list[dict] | None = None,
     client_info: dict | None = None,
     resume: str | None = None,
+    saved_proposals: list[dict] | None = None,
 ) -> dict:
     """
     Point d'entrée principal du modèle local Lia.
@@ -2653,7 +2684,13 @@ def recommander_local(
     intent = _apply_intent_guardrails(prompt_utilisateur, raw_intent, confidence, constraints)
 
     recalled_response = _resolve_recalled_proposal(
-        prompt_utilisateur, history, constraints, lexicon, lang, prenom
+        prompt_utilisateur,
+        history,
+        constraints,
+        lexicon,
+        lang,
+        prenom,
+        saved_proposals=saved_proposals,
     )
     if recalled_response is not None:
         return recalled_response

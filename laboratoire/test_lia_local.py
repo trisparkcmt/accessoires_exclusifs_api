@@ -176,6 +176,45 @@ class LiaLocalModelTests(TestCase):
         self.assertIn('"budget_max_fcfa":200000', context)
         self.assertIn('"nom":"Oud Royal"', context)
 
+    def test_recall_saved_proposal_after_many_unrelated_messages(self):
+        prompt = "Tu nas pas acces a la derniere composition que tu ma fait ?"
+        saved_proposals = [
+            {
+                'content': 'Je vous ai proposé une création en 30 ml.',
+                'metadata': {
+                    '_lia_request_prompt': 'Je veux un parfum doux à la vanille en 30 ml.',
+                    '_lia_saved_proposal': {
+                        'flacon_id': self.flacon_30.id,
+                        'quantite_demandee_ml': 30,
+                        'essences_pre_faites': [
+                            {'id': self.essence_vanille.id, 'quantite_ml': 13.5},
+                        ],
+                    },
+                },
+            },
+        ]
+        response = recommander_local(
+            prompt,
+            saved_proposals=saved_proposals,
+        )
+
+        self.assertEqual(response['flacon_id'], self.flacon_30.id)
+        self.assertEqual(response['essences_pre_faites'], [
+            {'id': self.essence_vanille.id, 'quantite_ml': 13.5},
+        ])
+        self.assertIn('Vanille Bourbon Douce', response['message'])
+
+        with patch.dict('os.environ', {
+            'LLM_PROVIDER': 'gemini',
+            'GEMINI_API_KEY': 'not-used-for-saved-recall',
+        }):
+            provider_response = demander_recommandation_ia(
+                prompt,
+                saved_proposals=saved_proposals,
+            )
+        self.assertNotIn('error', provider_response)
+        self.assertEqual(provider_response['flacon_id'], self.flacon_30.id)
+
     def test_language_detection_and_constraint_extraction(self):
         self.assertEqual(detecter_langue("Bonjour, je veux un parfum doux"), 'fr')
         self.assertEqual(detecter_langue("Hello, I want a sweet vanilla perfume"), 'en')
@@ -727,6 +766,97 @@ class LiaLocalAPITests(APITestCase):
         current_conversation.refresh_from_db()
         self.assertGreater(current_conversation.updated_at, old_timestamp)
         self.assertFalse(older_conversation.messages.filter(content='200000').exists())
+
+    def test_api_keeps_and_loads_saved_proposals_after_history_cleanup(self):
+        from laboratoire.models import IAConversation, IAConversationMessage
+
+        conversation = IAConversation.objects.create(
+            client=self.user.client,
+            session_key='lia-proposal-archive',
+        )
+        saved_proposal = IAConversationMessage.objects.create(
+            conversation=conversation,
+            role='assistant',
+            content='Je vous ai proposé Oud Royal en flacon de 50 ml.',
+            metadata={
+                '_lia_request_prompt': 'Je cherche un parfum boisé.',
+                'flacon_id': self.flacon.id,
+                'quantite_demandee_ml': 50,
+                'essences_pre_faites': [{'id': self.essence.id, 'quantite_ml': 22.5}],
+            },
+        )
+        IAConversationMessage.objects.bulk_create([
+            IAConversationMessage(
+                conversation=conversation,
+                role='user',
+                content=f'Échange ordinaire numéro {index}',
+            )
+            for index in range(35)
+        ])
+        self.client.force_authenticate(user=self.user)
+        with (
+            patch('laboratoire.views.demander_recommandation_ia') as mock_ia,
+            patch('laboratoire.views.generer_resume_conversation', return_value='Résumé'),
+            patch('threading.Thread.start', return_value=None),
+        ):
+            mock_ia.return_value = {'message': 'Je retrouve votre proposition.', 'parfums_existants_recommandes': []}
+            response = self.client.post(
+                '/api/v1/lab/ia-recommandation/',
+                {'prompt': "Tu n'as pas accès à la dernière composition que tu m'as faite ?"},
+                format='json',
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertTrue(IAConversationMessage.objects.filter(pk=saved_proposal.pk).exists())
+        saved_proposal.refresh_from_db()
+        self.assertIn('_lia_saved_proposal', saved_proposal.metadata)
+        proposals_passed = mock_ia.call_args.kwargs['saved_proposals']
+        self.assertEqual(len(proposals_passed), 1)
+        self.assertEqual(
+            proposals_passed[0]['metadata']['_lia_saved_proposal']['essences_pre_faites'][0]['id'],
+            self.essence.id,
+        )
+
+    def test_api_persists_full_rendered_custom_proposal(self):
+        from laboratoire.models import IAConversation, IAConversationMessage
+
+        IAConversation.objects.create(
+            client=self.user.client,
+            session_key='lia-save-rendered-proposal',
+        )
+        self.client.force_authenticate(user=self.user)
+        with (
+            patch('laboratoire.views.demander_recommandation_ia') as mock_ia,
+            patch('laboratoire.views.generer_resume_conversation', return_value='Résumé'),
+            patch('threading.Thread.start', return_value=None),
+        ):
+            mock_ia.return_value = {
+                'message': 'Voici votre création sur mesure.',
+                'quantite_demandee_ml': 50,
+                'budget_max_fcfa': 0,
+                'flacon_id': self.flacon.id,
+                'essences_pre_faites': [{'id': self.essence.id, 'quantite_ml': 22.5}],
+                'ingredients_sur_mesure': [],
+                'parfums_existants_recommandes': [],
+                'accessoires': [],
+                'diffuseurs': [],
+            }
+            response = self.client.post(
+                '/api/v1/lab/ia-recommandation/',
+                {'prompt': 'Je veux un parfum floral au jasmin.'},
+                format='json',
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        assistant_message = IAConversationMessage.objects.get(
+            role='assistant',
+            content='Voici votre création sur mesure.',
+        )
+        proposal = assistant_message.metadata['_lia_saved_proposal']
+        self.assertEqual(proposal['flacon_id'], self.flacon.id)
+        self.assertEqual(proposal['essences_pre_faites'][0]['id'], self.essence.id)
+        self.assertEqual(proposal['snapshot']['flacon']['contenance_ml'], 50)
+        self.assertEqual(proposal['snapshot']['essences_pre_faites'][0]['nom'], self.essence.nom)
 
     @patch.dict('os.environ', {'LLM_PROVIDER': 'local'})
     def test_api_ia_recommandation_local_end_to_end(self):

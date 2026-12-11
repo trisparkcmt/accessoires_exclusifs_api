@@ -204,6 +204,42 @@ def ia_recommandation(request):
         .values('role', 'content', 'metadata')
     )
     history = list(reversed(list(history_qs)))
+    saved_proposals = []
+    for message in conversation.messages.filter(role='assistant').order_by('created_at', 'id'):
+        metadata = message.metadata if isinstance(message.metadata, dict) else {}
+        saved_proposal = metadata.get('_lia_saved_proposal')
+        if not saved_proposal:
+            has_proposal = (
+                (metadata.get('flacon_id') and metadata.get('essences_pre_faites'))
+                or metadata.get('ingredients_sur_mesure')
+                or metadata.get('parfums_existants_recommandes')
+                or metadata.get('accessoires')
+                or metadata.get('diffuseurs')
+            )
+            if has_proposal:
+                saved_proposal = {
+                    key: metadata.get(key)
+                    for key in (
+                        'flacon_id',
+                        'quantite_demandee_ml',
+                        'budget_max_fcfa',
+                        'essences_pre_faites',
+                        'ingredients_sur_mesure',
+                        'parfums_existants_recommandes',
+                        'accessoires',
+                        'diffuseurs',
+                    )
+                }
+                saved_proposal['snapshot'] = {}
+                metadata['_lia_saved_proposal'] = saved_proposal
+                message.metadata = metadata
+                message.save(update_fields=['metadata'])
+        if saved_proposal:
+            saved_proposals.append({
+                'role': 'assistant',
+                'content': message.content,
+                'metadata': metadata,
+            })
 
     print(f"[VIEW ia_recommandation] Résumé existant: {bool(resume_existant)} ({len(resume_existant)} chars)", flush=True)
 
@@ -213,6 +249,7 @@ def ia_recommandation(request):
         history=history,
         client_info=client_info,
         resume=resume_existant or None,
+        saved_proposals=saved_proposals,
     )
     if "error" in reponse_ia:
         return Response(reponse_ia, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -221,7 +258,7 @@ def ia_recommandation(request):
     assistant_message = reponse_ia.get('message', 'Voici quelques recommandations :')
     # On garde tout le JSON LIA dans metadata (sauf le champ 'message' déjà dans content)
     assistant_metadata = {k: v for k, v in reponse_ia.items() if k != 'message'}
-    IAConversationMessage.objects.create(
+    assistant_record = IAConversationMessage.objects.create(
         conversation=conversation,
         role='assistant',
         content=assistant_message,
@@ -258,11 +295,16 @@ def ia_recommandation(request):
     t.start()
 
     # --- Nettoyage : ne garder que les 30 derniers messages ---
-    total_messages = conversation.messages.count()
-    if total_messages > 30:
-        ids_a_supprimer = list(
-            conversation.messages.order_by('created_at')[:total_messages - 30].values_list('id', flat=True)
+    ordinary_messages = [
+        message['id']
+        for message in conversation.messages.order_by('created_at', 'id').values('id', 'metadata')
+        if not (
+            isinstance(message['metadata'], dict)
+            and message['metadata'].get('_lia_saved_proposal')
         )
+    ]
+    if len(ordinary_messages) > 30:
+        ids_a_supprimer = ordinary_messages[:len(ordinary_messages) - 30]
         IAConversationMessage.objects.filter(id__in=ids_a_supprimer).delete()
 
     # --- Construction de la réponse ---
@@ -371,6 +413,29 @@ def ia_recommandation(request):
         'accessoires': AccessoireLabSerializer(accessoires, many=True).data,
         'diffuseurs': DiffuseurLabSerializer(diffuseurs, many=True).data,
     }
+
+    if (
+        response_data['flacon']
+        or response_data['essences_pre_faites']
+        or response_data['ingredients_sur_mesure']
+        or response_data['parfums_existants']
+        or response_data['accessoires']
+        or response_data['diffuseurs']
+    ):
+        assistant_metadata['_lia_request_prompt'] = prompt
+        assistant_metadata['_lia_saved_proposal'] = {
+            'flacon_id': flacon.id if flacon and afficher_flacon else 0,
+            'quantite_demandee_ml': quantite_demandee_ml,
+            'budget_max_fcfa': reponse_ia.get('budget_max_fcfa', 0),
+            'essences_pre_faites': reponse_ia.get('essences_pre_faites', []),
+            'ingredients_sur_mesure': reponse_ia.get('ingredients_sur_mesure', []),
+            'parfums_existants_recommandes': ids_parfums,
+            'accessoires': ids_accessoires,
+            'diffuseurs': ids_diffuseurs,
+            'snapshot': response_data,
+        }
+        assistant_record.metadata = assistant_metadata
+        assistant_record.save(update_fields=['metadata'])
 
     print(f"<<< [VIEW ia_recommandation] Succes! Reponse finale envoyee: '{assistant_message[:120]}...'\n", flush=True)
     return Response(response_data)

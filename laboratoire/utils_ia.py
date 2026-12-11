@@ -1498,7 +1498,13 @@ def verifier_budget_reponse(reponse_dict, prompt_utilisateur=''):
     return reponse_dict
 
 
-def demander_recommandation_ia(prompt_utilisateur, history=None, client_info=None, resume=None):
+def demander_recommandation_ia(
+    prompt_utilisateur,
+    history=None,
+    client_info=None,
+    resume=None,
+    saved_proposals=None,
+):
     """
     Envoie le prompt à l'IA avec Function Calling (Tools API) et ajuste automatiquement
     la règle des 45% en Python de façon déterministe.
@@ -1508,6 +1514,13 @@ def demander_recommandation_ia(prompt_utilisateur, history=None, client_info=Non
     """
     provider = os.environ.get('LLM_PROVIDER', getattr(settings, 'LLM_PROVIDER', 'gemini')).lower()
     contexte_client_et_historique = meubler_contexte_historique(history=history, client_info=client_info, resume=resume)
+    force_local_proposal_recall = False
+    if saved_proposals:
+        from laboratoire.lia_local_model import _detect_proposal_recall
+
+        force_local_proposal_recall = _detect_proposal_recall(prompt_utilisateur)
+        if force_local_proposal_recall:
+            provider = 'local'
 
     print(f"\n[IA-RECOMMANDATION] Nouveau prompt recu: '{prompt_utilisateur}' (Provider: {provider})", flush=True)
     print(
@@ -1582,6 +1595,7 @@ Tu DOIS obligatoirement renvoyer ta réponse finale sous la forme d'un objet JSO
             history=history,
             client_info=client_info,
             resume=resume,
+            saved_proposals=saved_proposals,
         )
         return json.dumps(res_local, ensure_ascii=False)
 
@@ -1594,7 +1608,11 @@ Tu DOIS obligatoirement renvoyer ta réponse finale sous la forme d'un objet JSO
         'ollama': _appel_provider_ollama,
     }
 
-    primary_provider = os.environ.get('LLM_PROVIDER', getattr(settings, 'LLM_PROVIDER', 'gemini')).lower()
+    primary_provider = (
+        'local'
+        if force_local_proposal_recall
+        else os.environ.get('LLM_PROVIDER', getattr(settings, 'LLM_PROVIDER', 'gemini')).lower()
+    )
     if primary_provider == 'hf':
         primary_provider = 'huggingface'
 
