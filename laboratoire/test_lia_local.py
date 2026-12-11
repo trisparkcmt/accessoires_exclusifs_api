@@ -569,3 +569,51 @@ class LiaLocalAPITests(APITestCase):
         res_too_old = recommander_local('fait alors le parfum que mavait proposer', history=history_4_back)
         # Ne doit pas rappeler le flacon 30ml d'il y a 4 réponses : compose avec le flacon par défaut (50ml)
         self.assertEqual(res_too_old['flacon_id'], self.flacon.id)
+
+        # Formulation collée 'dejafait' -> parfum_existant
+        from laboratoire.lia_local_model import normalize_text, _apply_intent_guardrails, extraire_contraintes
+        self.assertEqual(normalize_text('et pour un parfum dejafait'), 'et pour un parfum deja fait')
+        self.assertEqual(
+            _apply_intent_guardrails('et pour un parfum dejafait', 'parfum_sur_mesure', 0.5, extraire_contraintes('et pour un parfum dejafait')),
+            'parfum_existant',
+        )
+
+    def test_collect_training_samples_filtre_erreurs_et_reliquat_correction(self):
+        from laboratoire.lia_local_model import collect_conversation_training_samples
+        from laboratoire.models import IAConversation, IAConversationMessage
+
+        conv = IAConversation.objects.create(client=self.user.client, session_key='sess-learn-corr')
+
+        # 1. Une salutation pure ('yo') qui avait reçu à tort un flacon ne doit JAMAIS être apprise
+        IAConversationMessage.objects.create(conversation=conv, role='user', content='yo')
+        IAConversationMessage.objects.create(
+            conversation=conv,
+            role='assistant',
+            content='Création 50ml',
+            metadata={'flacon_id': self.flacon.id, 'essences_pre_faites': [{'id': self.essence.id, 'quantite_ml': 22.5}]},
+        )
+
+        # 2. Une demande mal comprise ('parfum pret toutsuite') corrigée au tour suivant
+        IAConversationMessage.objects.create(conversation=conv, role='user', content='parfum pret toutsuite')
+        IAConversationMessage.objects.create(
+            conversation=conv,
+            role='assistant',
+            content='Création sur-mesure',
+            metadata={'flacon_id': self.flacon.id, 'essences_pre_faites': [{'id': self.essence.id, 'quantite_ml': 22.5}]},
+        )
+        # Correction client qui aboutit sur parfum_existant
+        IAConversationMessage.objects.create(conversation=conv, role='user', content='non je voulais un parfum deja fait')
+        IAConversationMessage.objects.create(
+            conversation=conv,
+            role='assistant',
+            content='Voici nos parfums prêts à l emploi.',
+            metadata={'parfums_existants_recommandes': [101]},
+        )
+
+        samples = collect_conversation_training_samples()
+        # 'yo' ne doit pas figurer
+        self.assertFalse(any(txt == 'yo' for txt, _ in samples))
+        # 'parfum pret toutsuite' ne doit PAS être appris comme parfum_sur_mesure,
+        # mais ré-étiqueté en 'parfum_existant' grâce à la correction suivante
+        self.assertNotIn(('parfum pret toutsuite', 'parfum_sur_mesure'), samples)
+        self.assertIn(('parfum pret toutsuite', 'parfum_existant'), samples)

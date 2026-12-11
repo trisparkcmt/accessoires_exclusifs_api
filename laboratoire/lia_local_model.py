@@ -96,6 +96,10 @@ def normalize_text(text: str) -> str:
         .replace('surmesure', 'sur mesure')
         .replace('ducoup', 'du coup')
         .replace('vasy', 'vas y')
+        .replace('dejafaits', 'deja fait')
+        .replace('dejafait', 'deja fait')
+        .replace('toutfaits', 'tout fait')
+        .replace('toutfait', 'tout fait')
     )
     cleaned = re.sub(r"['’`]", ' ', cleaned)
     cleaned = re.sub(r'[^a-z0-9\s]+', ' ', cleaned)
@@ -443,10 +447,66 @@ def load_training_data(data_path: Path | None = None) -> dict:
         return json.load(fh)
 
 
+def _is_pure_greeting_message(text: str) -> bool:
+    norm = normalize_text(text)
+    words = set(norm.split())
+    if not words or len(words) > 4:
+        return False
+    greeting_tokens = {
+        'bonjour', 'bonsoir', 'salut', 'coucou', 'yo', 'wesh', 'cc', 'slt', 'bjr', 'bsr',
+        'hello', 'hi', 'hey', 'hola', 'morning', 'evening', 'afternoon', 'good',
+    }
+    if not (words & greeting_tokens):
+        return False
+    non_greeting = words - greeting_tokens - {'a', 'tous', 'tout', 'le', 'monde', 'bro', 'frere', 'mec', 'numba', 'lia', 'ia', 'ai', 'there', 'guys'}
+    return not non_greeting
+
+
+def _is_user_correction_or_dissatisfaction(text: str) -> bool:
+    """Détecte si le client corrige Numba AI ou exprime son insatisfaction au tour suivant."""
+    norm = normalize_text(text)
+    if not norm:
+        return False
+    if norm in ('non merci', 'no thanks', 'no thank you'):
+        return False
+    correction_cues = (
+        'pas ca', 'c est pas ca', 'ce n est pas ca', 'pas ce que',
+        'tu ne comprends pas', 'tu comprends pas', 'tu m as pas compris', 'tu ma pas compris',
+        'tu te trompes', 'tu t es trompe', 'je t ai dit', 'je tai dit',
+        'tu m as propose', 'tu ma proposer', 'pourquoi tu', 'n importe quoi',
+        'rien a voir', 'mauvaise reponse', 'pas du tout', 'javais demande', 'j avais demande',
+        'hors budget', 'pas un grand budget', 'trop cher', 'il ya pas', 'il y a pas',
+        'non je veux', 'non je voulais', 'non plutot', 'non un ', 'non une ', 'non des ',
+        'not what i', 'you misunderstood', 'wrong', 'i asked for', 'no i want', 'no i meant',
+    )
+    if any(p in norm for p in correction_cues):
+        return True
+    words = norm.split()
+    if words and words[0] in ('non', 'no') and len(words) >= 2:
+        return True
+    return False
+
+
+def _infer_label_from_metadata(meta: dict | None) -> str | None:
+    if not isinstance(meta, dict):
+        return None
+    if (meta.get('flacon_id') or 0) > 0 and meta.get('essences_pre_faites'):
+        return 'parfum_sur_mesure'
+    if meta.get('parfums_existants_recommandes'):
+        return 'parfum_existant'
+    if meta.get('diffuseurs') and not meta.get('accessoires'):
+        return 'diffuseur'
+    if meta.get('accessoires'):
+        return 'accessoire'
+    return None
+
+
 def collect_conversation_training_samples(limit: int = 300) -> list[tuple[str, str]]:
     """
     Extrait automatiquement les vraies demandes clients réussies depuis IAConversationMessage
     pour enrichir le classifieur local (distillation depuis les échanges passés).
+    Ignore les échanges suivis d'une correction/insatisfaction client, ne retient jamais
+    les salutations pures, et ré-étiquette la demande initiale lorsque la correction suivante aboutit.
     """
     samples: list[tuple[str, str]] = []
     try:
@@ -457,6 +517,9 @@ def collect_conversation_training_samples(limit: int = 300) -> list[tuple[str, s
             .order_by('conversation_id', 'created_at')
             .values('conversation_id', 'role', 'content', 'metadata')
         )
+
+        # Grouper les échanges (user_text, label) par conversation
+        exchanges_by_conv: dict[int, list[tuple[str, str | None]]] = defaultdict(list)
         prev_user_by_conv: dict[int, str] = {}
         for msg in conversations:
             conv_id = msg['conversation_id']
@@ -464,27 +527,40 @@ def collect_conversation_training_samples(limit: int = 300) -> list[tuple[str, s
                 prev_user_by_conv[conv_id] = msg['content']
             elif msg['role'] == 'assistant' and conv_id in prev_user_by_conv:
                 user_text = (prev_user_by_conv.pop(conv_id) or '').strip()
-                meta = msg.get('metadata') or {}
-                if not user_text or not isinstance(meta, dict):
+                if not user_text:
+                    continue
+                label = _infer_label_from_metadata(msg.get('metadata'))
+                exchanges_by_conv[conv_id].append((user_text, label))
+
+        for exchanges in exchanges_by_conv.values():
+            for idx, (user_text, label) in enumerate(exchanges):
+                if not label or _is_pure_greeting_message(user_text):
                     continue
 
-                if meta.get('flacon_id') and meta.get('essences_pre_faites'):
-                    label = 'parfum_sur_mesure'
-                elif meta.get('parfums_existants_recommandes'):
-                    label = 'parfum_existant'
-                elif meta.get('diffuseurs') and not meta.get('accessoires'):
-                    label = 'diffuseur'
-                elif meta.get('accessoires'):
-                    label = 'accessoire'
-                else:
-                    continue
+                # Vérifier si le client a corrigé ou contesté cette réponse juste au tour suivant
+                next_exchange = exchanges[idx + 1] if (idx + 1) < len(exchanges) else None
+                if next_exchange is not None:
+                    next_user_text, next_label = next_exchange
+                    if _is_user_correction_or_dissatisfaction(next_user_text):
+                        # Ne pas renforcer la mauvaise réponse : si la correction suivante a abouti
+                        # sans être elle-même contestée ensuite, associer la phrase initiale à la vraie intention
+                        after_next = exchanges[idx + 2] if (idx + 2) < len(exchanges) else None
+                        correction_also_rejected = (
+                            after_next is not None
+                            and _is_user_correction_or_dissatisfaction(after_next[0])
+                        )
+                        if next_label and next_label != label and not correction_also_rejected:
+                            samples.append((user_text, next_label))
+                        continue
 
                 samples.append((user_text, label))
                 if len(samples) >= limit:
                     break
+            if len(samples) >= limit:
+                break
     except Exception as exc:
         logger.debug(f"[LIA LOCAL] Impossible de lire IAConversationMessage: {exc}")
-    return samples
+    return samples[:limit]
 
 
 def evaluate_classifier(samples: list[tuple[str, str]], folds: int = 5) -> dict:
