@@ -93,40 +93,6 @@ def normaliser_reponse_composition(reponse_dict):
     return reponse_dict
 
 
-def _is_direct_wellbeing_question(prompt):
-    from laboratoire.lia_local_model import normalize_text
-
-    normalized = normalize_text(prompt)
-    asks_wellbeing = bool(re.search(
-        r'\b(?:comment (?:tu|vous) vas|tu vas bien|vous allez bien|ca va|comment va ta journee)\b',
-        normalized,
-    ))
-    product_terms = {
-        'parfum', 'parfums', 'perfume', 'perfumes', 'fragrance', 'essence',
-        'essences', 'flacon', 'diffuseur', 'diffuseurs', 'accessoire',
-        'accessoires', 'vaporisateur', 'budget', 'prix', 'acheter', 'cherche',
-        'veux', 'recommande', 'recommander',
-    }
-    return asks_wellbeing and not (set(normalized.split()) & product_terms)
-
-
-def _is_dating_with_man_request(prompt):
-    from laboratoire.lia_local_model import normalize_text
-
-    normalized = normalize_text(prompt)
-    dating_phrases = (
-        'sortir avec un homme', 'sortie avec un homme', 'rendez vous avec un homme',
-        'date avec un homme', 'diner avec un homme', 'sortir avec mon copain',
-        'going out with a man', 'going on a date with a man', 'date with a man',
-        'dinner with a man', 'going out with my boyfriend',
-    )
-    has_french_dating_phrase = bool(re.search(
-        r'\b(?:sortir|sortie|rendez vous|date|diner) avec un (?:\w+ )?homme\b',
-        normalized,
-    ))
-    return has_french_dating_phrase or any(phrase in normalized for phrase in dating_phrases)
-
-
 def ajuster_composition_45_percent(reponse_dict):
     """
     Ajuste de façon 100% déterministe en Python les quantités (en ml) d'une composition sur mesure
@@ -1496,16 +1462,6 @@ def demander_recommandation_ia(prompt_utilisateur, history=None, client_info=Non
         print(f"[IA-RECOMMANDATION] Contexte: résumé existant ({len(resume)} chars)", flush=True)
     else:
         print(f"[IA-RECOMMANDATION] Contexte: {len(history or [])} messages bruts (pas encore de résumé)", flush=True)
-
-    if _is_direct_wellbeing_question(prompt_utilisateur) or _is_dating_with_man_request(prompt_utilisateur):
-        from laboratoire.lia_local_model import recommander_local
-
-        return recommander_local(
-            prompt_utilisateur,
-            history=history,
-            client_info=client_info,
-            resume=resume,
-        )
 
     system_prompt = f"""Tu es un expert parfumeur et conseiller de vente pour la boutique Accessoire Exclusif.
 {contexte_client_et_historique}

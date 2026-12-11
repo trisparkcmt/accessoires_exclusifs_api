@@ -276,10 +276,7 @@ def extraire_contraintes(prompt: str) -> dict:
         genre = 'femme'
     elif any(cue in norm for cue in male_recipients):
         genre = 'homme'
-    elif any(cue in norm for cue in dating_a_man) or re.search(
-        r'\b(?:sortir|sortie|rendez vous|date|diner) avec un (?:\w+ )?homme\b',
-        norm,
-    ):
+    elif any(cue in norm for cue in dating_a_man):
         genre = 'femme'
     elif words & {'homme', 'hommes', 'masculin', 'masculine', 'monsieur', 'mari', 'copain', 'papa', 'pere', 'garcon', 'men', 'man', 'male', 'husband', 'boyfriend'}:
         genre = 'homme'
@@ -319,6 +316,11 @@ def extraire_contraintes(prompt: str) -> dict:
             'budget illimite', 'no budget limit', 'any budget',
         )
     )
+    budget_non_precise = bool(
+        re.search(r'\bbudget\b|\bbudgets\b', norm)
+        and not budget_max_fcfa
+        and not reset_budget
+    )
 
     return {
         'budget_max_fcfa': budget_max_fcfa,
@@ -327,6 +329,7 @@ def extraire_contraintes(prompt: str) -> dict:
         'intensite': intensite,
         'exclusions': exclusions,
         'low_budget': low_budget,
+        'budget_non_precise': budget_non_precise,
         'reset_budget': reset_budget,
     }
 
@@ -846,12 +849,12 @@ def _score_catalogue_candidates(
         # Alignement genre
         item_genre = item.get('genre_cible')
         if wanted_genre and item_genre:
-            if item_genre not in (wanted_genre, 'mixte'):
-                continue
             if item_genre == wanted_genre:
                 score += 0.55
             elif item_genre == 'mixte':
                 score += 0.20
+            else:
+                score -= 0.45
 
         # Alignement intensité
         item_intensite = item.get('intensite')
@@ -1313,14 +1316,11 @@ def _generer_reponse_discussion(prompt: str, lang: str, prenom: str = '') -> str
             else f"I am Numba AI{appel}, your virtual advisor at Accessoires Exclusifs. I am always happy to chat with you or guide you through our fragrances whenever you like!"
         )
 
-    if any(k in norm for k in (
-        'tu vas bien', 'vous allez bien', 'comment tu vas', 'comment vous allez',
-        'ca va', 'comment va ta journee', 'comment se passe', 'how is your day', 'how are you',
-    )):
+    if any(k in norm for k in ('tu vas bien', 'ca va', 'comment se passe', 'how is your day', 'how are you')):
         return (
-            f"Je vais bien, merci de demander{appel} ! Et vous, comment se passe votre journée ?"
+            f"Je vais très bien merci{appel}, et j'espère que votre journée se passe à merveille ! De quoi avez-vous envie de parler aujourd'hui ?"
             if lang == 'fr'
-            else f"I am doing well, thank you for asking{appel}! How is your day going?"
+            else f"I am doing wonderfully thank you{appel}, and I hope your day is going great! What would you like to talk about today?"
         )
 
     if any(k in norm for k in ('fatigue', 'ennuie', 'chaud', 'triste', 'tired', 'bored')):
@@ -1696,7 +1696,7 @@ def _apply_intent_guardrails(
         ))
     )
     has_custom_perfume_cue = bool(words & {'parfum', 'parfums', 'perfume', 'perfumes', 'fragrance', 'fragrances', 'essence', 'essences', 'flacon', 'vanille', 'vanilla', 'oud', 'musc', 'musk', 'ambre', 'amber', 'boise', 'woody', 'floral', 'frais', 'fresh', 'sucre', 'sweet', 'sauvage', 'baccarat', 'sent', 'senteur', 'senteurs', 'scent', 'scents', 'odeur', 'notes'})
-    has_budget_or_ml = bool(constraints.get('budget_max_fcfa') or constraints.get('quantite_demandee_ml') or constraints.get('low_budget'))
+    has_budget_or_ml = bool(constraints.get('budget_max_fcfa') or constraints.get('quantite_demandee_ml') or constraints.get('low_budget') or constraints.get('budget_non_precise'))
     has_discovery_cue = any(
         p in norm for p in (
             'propose moi', 'suggere', 'idee cadeau', 'cadeau', 'offrir', 'surprise',
@@ -1891,10 +1891,14 @@ def _resolve_recalled_proposal(
     merged_low_budget = bool(constraints.get('low_budget'))
     merged_exclusions = list(constraints.get('exclusions') or [])
 
+    merged_budget_non_precise = bool(constraints.get('budget_non_precise'))
     for ut in associated_user_texts:
         uc = extraire_contraintes(ut)
-        if not merged_budget and uc.get('budget_max_fcfa'):
+        if uc.get('budget_max_fcfa'):
             merged_budget = uc['budget_max_fcfa']
+            merged_budget_non_precise = False
+        elif uc.get('budget_non_precise'):
+            merged_budget_non_precise = True
         if not merged_ml and uc.get('quantite_demandee_ml'):
             merged_ml = uc['quantite_demandee_ml']
         if not merged_genre and uc.get('genre'):
@@ -1909,6 +1913,7 @@ def _resolve_recalled_proposal(
 
     recalled_constraints = {
         'budget_max_fcfa': merged_budget,
+        'budget_non_precise': merged_budget_non_precise,
         'quantite_demandee_ml': merged_ml,
         'genre': merged_genre,
         'intensite': merged_intensite,
@@ -2138,6 +2143,7 @@ def _enrich_query_from_context(
 
     # Fusionner les contraintes persistantes depuis les messages précédents (du plus récent au plus ancien)
     merged_budget = constraints.get('budget_max_fcfa') or 0
+    merged_budget_non_precise = bool(constraints.get('budget_non_precise'))
     merged_ml = constraints.get('quantite_demandee_ml') or 0
     merged_genre = constraints.get('genre')
     merged_intensite = constraints.get('intensite')
@@ -2169,6 +2175,7 @@ def _enrich_query_from_context(
     relevant_prev_texts = []
     if constraints.get('reset_budget'):
         merged_budget = 0
+        merged_budget_non_precise = False
         merged_low_budget = False
     else:
         for prev_txt in prev_user_texts:
@@ -2180,8 +2187,11 @@ def _enrich_query_from_context(
                 break
             relevant_prev_texts.append(prev_txt)
             pc = extraire_contraintes(prev_txt)
-            if not merged_budget and pc.get('budget_max_fcfa'):
+            if pc.get('budget_max_fcfa'):
                 merged_budget = pc['budget_max_fcfa']
+                merged_budget_non_precise = False
+            elif pc.get('budget_non_precise'):
+                merged_budget_non_precise = True
             if not merged_ml and pc.get('quantite_demandee_ml'):
                 merged_ml = pc['quantite_demandee_ml']
             if not merged_genre and pc.get('genre'):
@@ -2196,6 +2206,7 @@ def _enrich_query_from_context(
 
     merged_constraints = {
         'budget_max_fcfa': merged_budget,
+        'budget_non_precise': merged_budget_non_precise,
         'quantite_demandee_ml': merged_ml,
         'genre': merged_genre,
         'intensite': merged_intensite,
@@ -2253,6 +2264,14 @@ def recommander_local(
     effective_prompt, intent, constraints = _enrich_query_from_context(
         prompt_utilisateur, intent, constraints, history, resume
     )
+
+    if constraints.get('budget_non_precise'):
+        msg = (
+            f"Quel est votre budget maximal en FCFA{' ' + prenom if prenom else ''} ?"
+            if lang == 'fr'
+            else f"What is your maximum budget in FCFA{' ' + prenom if prenom else ''}?"
+        )
+        return _build_empty_response(msg)
 
     logger.info(
         f"[LIA LOCAL] lang={lang} raw_intent={raw_intent}({confidence:.2f}) -> intent={intent}, "
