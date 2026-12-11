@@ -2018,7 +2018,7 @@ def _detect_proposal_recall(prompt: str) -> bool:
         'retrouver ma composition', 'retrouve la composition',
         'earlier proposal', 'what you suggested', 'previous recommendation', 'one you proposed',
     )
-    if any(p in norm for p in ("j aime pas", "j aime plus", "je n aime pas", "je n aime plus", "pas ce que tu")):
+    if _is_proposal_feedback(prompt):
         return False
     if any(p in norm for p in recall_cues):
         return True
@@ -2027,6 +2027,111 @@ def _detect_proposal_recall(prompt: str) -> bool:
     ):
         return True
     return False
+
+
+def _is_proposal_feedback(
+    prompt: str,
+    history: list[dict] | None = None,
+    saved_proposals: list[dict] | None = None,
+) -> bool:
+    """Détecte un refus de recommandation en tenant compte des formulations et du contexte."""
+    norm = normalize_text(prompt)
+    if not norm:
+        return False
+
+    negative_cues = (
+        'j aime pas',
+        'jaime pas',
+        'je n aime pas',
+        'je naime pas',
+        'ne naime pas',
+        'j aime plus',
+        'jaime plus',
+        'je n aime plus',
+        'je naime plus',
+        'ne me plait pas',
+        'me plait pas',
+        'ne me convient pas',
+        'me convient pas',
+        'ne me correspond pas',
+        'me correspond pas',
+        'pas mon style',
+        'pas mon genre',
+        'pas mon truc',
+        'pas convaincu',
+        'pas convaincue',
+        'je prefere autre chose',
+        'je veux autre chose',
+        'je cherche autre chose',
+        'je voudrais autre chose',
+        'propose autre chose',
+        'propose moi autre chose',
+        'proposes autre chose',
+        'autre proposition',
+        'pas ce que je cherche',
+        'ca ne me dit rien',
+        'ca me dit rien',
+        'change de proposition',
+        'aucun ne me plait',
+        'aucune ne me plait',
+        'aucun de ces',
+        'aucune de ces',
+        'i do not like',
+        'i dont like',
+        'i dislike',
+        'not what i want',
+        'not my style',
+        'suggest something else',
+    )
+    if not any(cue in norm for cue in negative_cues):
+        return False
+
+    explicit_reference_cues = (
+        'ce que tu m as propose',
+        'ce que tu ma propose',
+        'ce que tu m as proposer',
+        'ce que tu ma proposer',
+        'ce que tu m a propose',
+        'ce que tu viens de proposer',
+        'ceux que tu m as propose',
+        'celle que tu m as propose',
+        'ce parfum',
+        'ces parfums',
+        'cette essence',
+        'ces essences',
+        'ce produit',
+        'ces produits',
+        'cette proposition',
+        'cette selection',
+        'cette recommandation',
+        'ce choix',
+        'ces choix',
+        'ce style',
+        'cette odeur',
+        'cette senteur',
+        'celui la',
+        'celle la',
+        'ceux la',
+        'celles la',
+        'what you',
+        'these perfumes',
+        'these products',
+        'this suggestion',
+        'this recommendation',
+        'that is not what i',
+        'not for me',
+    )
+    if any(cue in norm for cue in explicit_reference_cues):
+        return True
+
+    return any(
+        _extract_saved_proposal_from_assistant_msg(message)[0]
+        for message in (saved_proposals or [])
+    ) or any(
+        message.get('role') == 'assistant'
+        and _extract_saved_proposal_from_assistant_msg(message)[0]
+        for message in (history or [])
+    )
 
 
 def _extract_saved_proposal_from_assistant_msg(msg: dict) -> tuple[str, dict | None]:
@@ -2053,6 +2158,105 @@ def _extract_saved_proposal_from_assistant_msg(msg: dict) -> tuple[str, dict | N
         if '?' in (msg.get('content') or '') or any(p in content_norm for p in ('souhaitez vous', 'voulez vous', 'would you like')):
             return 'offer_custom', None
     return '', None
+
+
+def _answer_proposal_feedback(
+    prompt: str,
+    history: list[dict] | None,
+    saved_proposals: list[dict] | None,
+    lang: str,
+    prenom: str = '',
+) -> dict | None:
+    if not _is_proposal_feedback(prompt, history=history, saved_proposals=saved_proposals):
+        return None
+
+    latest_proposal = None
+    for msg in reversed(saved_proposals or []):
+        kind, metadata = _extract_saved_proposal_from_assistant_msg(msg)
+        if kind and metadata:
+            latest_proposal = (msg, kind, metadata)
+            break
+    if latest_proposal is None:
+        for msg in reversed(history or []):
+            if msg.get('role') != 'assistant':
+                continue
+            kind, metadata = _extract_saved_proposal_from_assistant_msg(msg)
+            if kind and metadata:
+                latest_proposal = (msg, kind, metadata)
+                break
+
+    names = []
+    if latest_proposal:
+        msg, kind, metadata = latest_proposal
+        saved = metadata.get('_lia_saved_proposal')
+        snapshot = saved.get('snapshot') if isinstance(saved, dict) else None
+        snapshot = snapshot if isinstance(snapshot, dict) else {}
+        product_keys = {
+            'custom': ('essences_pre_faites', 'ingredients_sur_mesure'),
+            'parfum_existant': ('parfums_existants',),
+            'accessoire': ('accessoires',),
+            'diffuseur': ('diffuseurs',),
+        }.get(kind, ())
+        for key in product_keys:
+            for item in snapshot.get(key, []) or []:
+                if isinstance(item, dict):
+                    name = item.get('nom') or item.get('name')
+                    if name and name not in names:
+                        names.append(name)
+
+        if not names:
+            from catalogue.models import Accessoire, DiffuseurParfum, Essence, Ingredient, Parfum
+
+            model_by_key = {
+                'essences_pre_faites': Essence,
+                'ingredients_sur_mesure': Ingredient,
+                'parfums_existants_recommandes': Parfum,
+                'accessoires': Accessoire,
+                'diffuseurs': DiffuseurParfum,
+            }
+            for key in product_keys:
+                meta_key = 'parfums_existants_recommandes' if key == 'parfums_existants' else key
+                model = model_by_key.get(meta_key)
+                if model is None:
+                    continue
+                proposal_metadata = {**(saved if isinstance(saved, dict) else {}), **metadata}
+                ids = proposal_metadata.get(meta_key) or []
+                ids = [item.get('id') if isinstance(item, dict) else item for item in ids]
+                found_names = model.objects.filter(pk__in=ids).values_list('nom', flat=True)
+                names.extend(name for name in found_names if name not in names)
+
+        if not names and msg.get('content'):
+            names.append(msg['content'].strip())
+
+    prefix = f"{prenom}, " if prenom else ""
+    if lang == 'fr':
+        if names:
+            listed_names = ', '.join(names[:5])
+            message = (
+                f"{prefix}je comprends, cette sélection ne te convient pas. "
+                f"Je t'avais proposé : {listed_names}. Je ne vais pas te les reproposer. "
+                "Qu'est-ce qui ne t'a pas plu : l'odeur, la marque, le prix ou le style ?"
+            )
+        else:
+            message = (
+                f"{prefix}je comprends que ma proposition ne te convienne pas, et je suis désolée. "
+                "Je ne vais pas prétendre qu'un produit est introuvable. Qu'est-ce qui ne t'a pas plu : "
+                "l'odeur, la marque, le prix ou le style ?"
+            )
+    else:
+        if names:
+            listed_names = ', '.join(names[:5])
+            message = (
+                f"{prefix}I understand that this selection is not right for you. "
+                f"I suggested: {listed_names}. I will not suggest them again. "
+                "What did you dislike: the scent, brand, price, or style?"
+            )
+        else:
+            message = (
+                f"{prefix}I understand that my suggestion was not right for you, and I am sorry. "
+                "I will not claim a product is missing. What did you dislike: the scent, brand, price, or style?"
+            )
+    return _build_empty_response(message)
 
 
 def _resolve_recalled_proposal(
@@ -2679,6 +2883,16 @@ def recommander_local(
     )
     if composition_answer is not None:
         return composition_answer
+
+    feedback_answer = _answer_proposal_feedback(
+        prompt_utilisateur,
+        history,
+        saved_proposals,
+        lang,
+        prenom,
+    )
+    if feedback_answer is not None:
+        return feedback_answer
 
     raw_intent, confidence, _ = clf.predict(prompt_utilisateur)
     intent = _apply_intent_guardrails(prompt_utilisateur, raw_intent, confidence, constraints)

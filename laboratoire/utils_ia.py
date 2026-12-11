@@ -1514,11 +1514,17 @@ def demander_recommandation_ia(
     """
     provider = os.environ.get('LLM_PROVIDER', getattr(settings, 'LLM_PROVIDER', 'gemini')).lower()
     contexte_client_et_historique = meubler_contexte_historique(history=history, client_info=client_info, resume=resume)
-    force_local_proposal_recall = False
-    if saved_proposals:
-        from laboratoire.lia_local_model import _detect_proposal_recall
+    from laboratoire.lia_local_model import _detect_proposal_recall, _is_proposal_feedback
 
-        force_local_proposal_recall = _detect_proposal_recall(prompt_utilisateur)
+    force_local_proposal_recall = (
+        _is_proposal_feedback(
+            prompt_utilisateur,
+            history=history,
+            saved_proposals=saved_proposals,
+        )
+        or bool(saved_proposals and _detect_proposal_recall(prompt_utilisateur))
+    )
+    if saved_proposals:
         if force_local_proposal_recall:
             provider = 'local'
 
@@ -1608,11 +1614,7 @@ Tu DOIS obligatoirement renvoyer ta réponse finale sous la forme d'un objet JSO
         'ollama': _appel_provider_ollama,
     }
 
-    primary_provider = (
-        'local'
-        if force_local_proposal_recall
-        else os.environ.get('LLM_PROVIDER', getattr(settings, 'LLM_PROVIDER', 'gemini')).lower()
-    )
+    primary_provider = 'local' if force_local_proposal_recall else provider
     if primary_provider == 'hf':
         primary_provider = 'huggingface'
 

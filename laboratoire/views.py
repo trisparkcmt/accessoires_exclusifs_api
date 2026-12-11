@@ -1,5 +1,7 @@
 from decimal import Decimal
+import json
 
+from django.core.serializers.json import DjangoJSONEncoder
 from django.utils import timezone
 from rest_framework import viewsets, status
 from rest_framework.decorators import action, api_view, permission_classes, throttle_classes
@@ -205,41 +207,43 @@ def ia_recommandation(request):
     )
     history = list(reversed(list(history_qs)))
     saved_proposals = []
-    for message in conversation.messages.filter(role='assistant').order_by('created_at', 'id'):
-        metadata = message.metadata if isinstance(message.metadata, dict) else {}
-        saved_proposal = metadata.get('_lia_saved_proposal')
-        if not saved_proposal:
-            has_proposal = (
-                (metadata.get('flacon_id') and metadata.get('essences_pre_faites'))
-                or metadata.get('ingredients_sur_mesure')
-                or metadata.get('parfums_existants_recommandes')
-                or metadata.get('accessoires')
-                or metadata.get('diffuseurs')
-            )
-            if has_proposal:
-                saved_proposal = {
-                    key: metadata.get(key)
-                    for key in (
-                        'flacon_id',
-                        'quantite_demandee_ml',
-                        'budget_max_fcfa',
-                        'essences_pre_faites',
-                        'ingredients_sur_mesure',
-                        'parfums_existants_recommandes',
-                        'accessoires',
-                        'diffuseurs',
-                    )
-                }
-                saved_proposal['snapshot'] = {}
-                metadata['_lia_saved_proposal'] = saved_proposal
-                message.metadata = metadata
-                message.save(update_fields=['metadata'])
-        if saved_proposal:
-            saved_proposals.append({
-                'role': 'assistant',
-                'content': message.content,
-                'metadata': metadata,
-            })
+    from laboratoire.lia_local_model import _detect_proposal_recall, _is_proposal_feedback
+    if _is_proposal_feedback(prompt, history=history) or _detect_proposal_recall(prompt):
+        for message in conversation.messages.filter(role='assistant').order_by('created_at', 'id'):
+            metadata = message.metadata if isinstance(message.metadata, dict) else {}
+            saved_proposal = metadata.get('_lia_saved_proposal')
+            if not saved_proposal:
+                has_proposal = (
+                    (metadata.get('flacon_id') and metadata.get('essences_pre_faites'))
+                    or metadata.get('ingredients_sur_mesure')
+                    or metadata.get('parfums_existants_recommandes')
+                    or metadata.get('accessoires')
+                    or metadata.get('diffuseurs')
+                )
+                if has_proposal:
+                    saved_proposal = {
+                        key: metadata.get(key)
+                        for key in (
+                            'flacon_id',
+                            'quantite_demandee_ml',
+                            'budget_max_fcfa',
+                            'essences_pre_faites',
+                            'ingredients_sur_mesure',
+                            'parfums_existants_recommandes',
+                            'accessoires',
+                            'diffuseurs',
+                        )
+                    }
+                    saved_proposal['snapshot'] = {}
+                    metadata['_lia_saved_proposal'] = saved_proposal
+                    message.metadata = metadata
+                    message.save(update_fields=['metadata'])
+            if saved_proposal:
+                saved_proposals.append({
+                    'role': 'assistant',
+                    'content': message.content,
+                    'metadata': metadata,
+                })
 
     print(f"[VIEW ia_recommandation] Résumé existant: {bool(resume_existant)} ({len(resume_existant)} chars)", flush=True)
 
@@ -434,7 +438,9 @@ def ia_recommandation(request):
             'diffuseurs': ids_diffuseurs,
             'snapshot': response_data,
         }
-        assistant_record.metadata = assistant_metadata
+        assistant_record.metadata = json.loads(
+            json.dumps(assistant_metadata, cls=DjangoJSONEncoder)
+        )
         assistant_record.save(update_fields=['metadata'])
 
     print(f"<<< [VIEW ia_recommandation] Succes! Reponse finale envoyee: '{assistant_message[:120]}...'\n", flush=True)

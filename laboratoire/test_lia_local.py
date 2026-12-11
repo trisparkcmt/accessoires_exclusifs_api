@@ -215,6 +215,68 @@ class LiaLocalModelTests(TestCase):
         self.assertNotIn('error', provider_response)
         self.assertEqual(provider_response['flacon_id'], self.flacon_30.id)
 
+    def test_disliking_proposal_acknowledges_saved_items_instead_of_claiming_missing_stock(self):
+        prompt = "Je n'aime pas ce que tu m'as proposé"
+        saved_proposals = [
+            {
+                'content': 'Voici les parfums proposés.',
+                'metadata': {
+                    '_lia_saved_proposal': {
+                        'parfums_existants_recommandes': [1, 2],
+                        'snapshot': {
+                            'parfums_existants': [
+                                {'id': 1, 'nom': 'Beau Parfum'},
+                                {'id': 2, 'nom': 'One Million Parfum'},
+                            ],
+                        },
+                    },
+                },
+            },
+        ]
+
+        with patch.dict('os.environ', {
+            'LLM_PROVIDER': 'gemini',
+            'GEMINI_API_KEY': 'not-used-for-feedback',
+        }):
+            response = demander_recommandation_ia(
+                prompt,
+                saved_proposals=saved_proposals,
+            )
+
+        self.assertNotIn('error', response)
+        self.assertIn('Beau Parfum', response['message'])
+        self.assertIn('One Million Parfum', response['message'])
+        self.assertIn('ne vais pas te les reproposer', response['message'])
+        self.assertNotIn('introuvable', response['message'].lower())
+        self.assertEqual(response['parfums_existants_recommandes'], [])
+
+    def test_common_rejection_phrasings_use_proposal_context(self):
+        from laboratoire.lia_local_model import _is_proposal_feedback
+
+        recent_proposal = [{
+            'role': 'assistant',
+            'content': 'Voici les parfums sélectionnés.',
+            'metadata': {'parfums_existants_recommandes': [1, 2]},
+        }]
+        for prompt in (
+            "Je n'aime pas ce que tu m'as proposé",
+            "Ça ne me plaît pas",
+            "Ce parfum ne me convient pas",
+            "Ce n'est pas ce que je cherche",
+            "Propose-moi autre chose",
+            "Ce n'est pas mon style",
+            "Aucun de ces parfums ne me plaît",
+            "Je naime pas ce que tu ma proposer",
+            "Je suis pas convaincu par cette sélection",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertTrue(
+                    _is_proposal_feedback(prompt, history=recent_proposal),
+                )
+
+        self.assertFalse(_is_proposal_feedback("Je n'aime pas la pluie"))
+        self.assertFalse(_is_proposal_feedback("Ça ne me plaît pas"))
+
     def test_language_detection_and_constraint_extraction(self):
         self.assertEqual(detecter_langue("Bonjour, je veux un parfum doux"), 'fr')
         self.assertEqual(detecter_langue("Hello, I want a sweet vanilla perfume"), 'en')
@@ -802,7 +864,7 @@ class LiaLocalAPITests(APITestCase):
             mock_ia.return_value = {'message': 'Je retrouve votre proposition.', 'parfums_existants_recommandes': []}
             response = self.client.post(
                 '/api/v1/lab/ia-recommandation/',
-                {'prompt': "Tu n'as pas accès à la dernière composition que tu m'as faite ?"},
+                {'prompt': "Je n'aime pas ce que tu m'as proposé"},
                 format='json',
             )
 
