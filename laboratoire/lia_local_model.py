@@ -1520,11 +1520,11 @@ def _generer_reponse_discussion(prompt: str, lang: str, prenom: str = '') -> str
             else f"I am Numba AI{appel}, your virtual advisor at Accessoires Exclusifs. I am always happy to chat with you or guide you through our fragrances whenever you like!"
         )
 
-    if any(k in norm for k in ('tu vas bien', 'ca va', 'comment se passe', 'how is your day', 'how are you')):
+    if _is_social_wellbeing_question(norm):
         return (
-            f"Je vais très bien merci{appel}, et j'espère que votre journée se passe à merveille ! De quoi avez-vous envie de parler aujourd'hui ?"
+            f"Ça va très bien, merci de demander{appel} ! Et toi, comment ça va ?"
             if lang == 'fr'
-            else f"I am doing wonderfully thank you{appel}, and I hope your day is going great! What would you like to talk about today?"
+            else f"I am doing well, thank you for asking{appel}! How are you?"
         )
 
     if any(k in norm for k in ('fatigue', 'ennuie', 'chaud', 'triste', 'tired', 'bored')):
@@ -1546,6 +1546,23 @@ def _generer_reponse_discussion(prompt: str, lang: str, prenom: str = '') -> str
         if lang == 'fr'
         else f"With pleasure{appel}, I am right here for a friendly chat! Anytime you want fragrance advice or want to compare scents, just let me know."
     )
+
+
+def _is_social_wellbeing_question(norm: str) -> bool:
+    return bool(re.search(
+        r'\b(?:'
+        r'comment\s+(?:tu\s+)?vas(?:\s+tu)?'
+        r'|(?:est\s+ce\s+que|esce\s+que|esce)\s+tu\s+vas?'
+        r'|tu\s+vas\s+bien'
+        r'|vas\s+tu\s+bien'
+        r'|ca\s+va(?:\s+bien)?'
+        r'|comment\s+se\s+passe\s+ta\s+journee'
+        r'|how\s+are\s+you(?:\s+doing)?'
+        r'|how\s+is\s+your\s+day(?:\s+going)?'
+        r'|how\s+is\s+it\s+going'
+        r')\b',
+        norm,
+    ))
 
 
 def _clean_comparison_fragment(fragment: str) -> str:
@@ -1861,6 +1878,9 @@ def _apply_intent_guardrails(
         non_greeting = words - greeting_tokens - {'a', 'tous', 'tout', 'le', 'monde', 'bro', 'frere', 'mec', 'numba', 'lia', 'ia', 'ai', 'there', 'guys'}
         if not non_greeting:
             return 'salutation'
+
+    if _is_social_wellbeing_question(norm):
+        return 'discussion_generale'
 
     # 1. Comparaison explicite prioritaire (même si le mot 'essence' ou 'parfum' est présent)
     has_comparaison = (
@@ -2524,6 +2544,83 @@ def _enrich_query_from_context(
     return prompt, intent, merged_constraints
 
 
+def _answer_composition_question(
+    prompt: str,
+    history: list[dict] | None,
+    lang: str,
+    prenom: str = '',
+) -> dict | None:
+    norm = normalize_text(prompt)
+    asks_why_single_essence = (
+        'essence' in norm
+        and any(cue in norm for cue in ('pourquoi', 'why'))
+        and any(cue in norm for cue in ('seule', 'seul', 'unique', 'une essence', 'qu une', 'only one', 'single'))
+    )
+    if not asks_why_single_essence:
+        return None
+
+    custom_meta = None
+    if history:
+        for msg in reversed([item for item in history if item.get('role') == 'assistant'][-3:]):
+            kind, meta = _extract_saved_proposal_from_assistant_msg(msg)
+            if kind == 'custom' and meta:
+                custom_meta = meta
+                break
+    if not custom_meta:
+        msg = (
+            "Une formule peut contenir une seule essence si c’est celle qui correspond le mieux à la demande, "
+            "mais ce n’est pas obligatoire : on peut aussi créer un accord de plusieurs essences. "
+            "Je n’ai pas le détail de la composition dont tu parles dans ce fil; renvoie-la-moi et je pourrai t’expliquer ce choix précisément."
+            if lang == 'fr'
+            else "A formula can use one essence when it best matches the request, but that is not a requirement; "
+            "it can also blend several essences. I cannot see the composition you mean in this conversation, "
+            "so share it with me and I can explain that specific choice."
+        )
+        return _build_empty_response(msg)
+
+    essences = custom_meta.get('essences_pre_faites') or []
+    if len(essences) != 1:
+        return None
+
+    flacon_ml = int(custom_meta.get('quantite_demandee_ml') or 0)
+    if not flacon_ml:
+        from catalogue.models import Flacon
+
+        flacon = Flacon.objects.filter(id=custom_meta.get('flacon_id'), actif=True).only('contenance_ml').first()
+        if flacon:
+            flacon_ml = int(flacon.contenance_ml)
+
+    essence_ml = round(float(essences[0].get('quantite_ml') or 0), 2)
+    base_ml = round(flacon_ml - essence_ml, 2) if flacon_ml else 0
+    prefix = f"{prenom}, " if prenom else ''
+    if lang == 'fr':
+        msg = (
+            f"{prefix}tu as raison, je n’ai pas répondu à ta question. J’ai retenu une seule essence "
+            "au lieu de construire un accord avec plusieurs : ce n’est pas une obligation, c’est le choix "
+            "fait par ma recommandation. "
+        )
+        if flacon_ml and essence_ml and base_ml >= 0:
+            essence_label = f"{essence_ml:g}".replace('.', ',')
+            base_label = f"{base_ml:g}".replace('.', ',')
+            msg += (
+                f"Dans le flacon de {flacon_ml} ml proposé, elle représente {essence_label} ml "
+                f"(45 %); les {base_label} ml restants sont la base Numba. "
+            )
+        msg += "Je peux refaire la formule avec plusieurs essences complémentaires si tu préfères."
+    else:
+        msg = (
+            f"{prefix}you are right; I did not answer your question. I chose one essence instead of "
+            "building a blend, but that is not a requirement. "
+        )
+        if flacon_ml and essence_ml and base_ml >= 0:
+            msg += (
+                f"In the {flacon_ml} ml bottle I suggested, it makes up {essence_ml:g} ml; "
+                f"the remaining {base_ml:g} ml is the Numba base. "
+            )
+        msg += "I can redo the formula with several complementary essences if you prefer."
+    return _build_empty_response(msg)
+
+
 def recommander_local(
     prompt_utilisateur: str,
     history: list[dict] | None = None,
@@ -2542,6 +2639,15 @@ def recommander_local(
     lang = detecter_langue(prompt_utilisateur)
     prenom = ((client_info or {}).get('prenom') or '').strip()
     constraints = extraire_contraintes(prompt_utilisateur)
+
+    composition_answer = _answer_composition_question(
+        prompt_utilisateur,
+        history,
+        lang,
+        prenom,
+    )
+    if composition_answer is not None:
+        return composition_answer
 
     raw_intent, confidence, _ = clf.predict(prompt_utilisateur)
     intent = _apply_intent_guardrails(prompt_utilisateur, raw_intent, confidence, constraints)
@@ -2587,9 +2693,9 @@ def recommander_local(
     # 1. Salutations
     if intent == 'salutation':
         msg = (
-            f"Bonjour{' ' + prenom if prenom else ''} ! Je suis Numba AI, votre conseillère parfumerie. Dites-moi quelles senteurs, quel budget ou quel type de produit vous recherchez."
+            f"Bonjour{' ' + prenom if prenom else ''} ! Je suis Numba AI, ravie de discuter avec toi. Comment puis-je t’aider aujourd’hui ?"
             if lang == 'fr'
-            else f"Hello{' ' + prenom if prenom else ''}! I am Numba AI, your fragrance advisor. Tell me which scents, budget, or product type you are looking for."
+            else f"Hello{' ' + prenom if prenom else ''}! I am Numba AI. Nice to hear from you; what can I help you with today?"
         )
         return _build_empty_response(msg)
 
@@ -2606,6 +2712,8 @@ def recommander_local(
             'acheter', 'commander', 'recommander', 'senteur', 'senteurs',
         }
         if (
+            not _is_social_wellbeing_question(normalize_text(prompt_utilisateur))
+            and
             len(normalize_text(prompt_utilisateur).split()) >= 2
             and known_feature_ratio < 0.45
             and not (set(normalize_text(prompt_utilisateur).split()) & known_request_words)

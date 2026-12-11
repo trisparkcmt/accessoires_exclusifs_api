@@ -477,7 +477,55 @@ class LiaLocalModelTests(TestCase):
         res_en = recommander_local("I just want to chat, how is your day going?")
         self.assertEqual(res_en['flacon_id'], 0)
         self.assertEqual(res_en['essences_pre_faites'], [])
-        self.assertTrue(any(w in res_en['message'].lower() for w in ('chat', 'talk', 'wonderfully')))
+        self.assertTrue(any(w in res_en['message'].lower() for w in ('chat', 'talk', 'doing well')))
+
+    def test_social_small_talk_answers_the_question_naturally(self):
+        for prompt in ('comment tu vas ?', 'esce tu va bien ??', 'ça va bien ?', 'how are you doing?'):
+            with self.subTest(prompt=prompt):
+                result = recommander_local(prompt, client_info={'prenom': 'Greg'})
+                self.assertNotIn("pas sûr d'avoir compris", result['message'].lower())
+                self.assertNotIn('parfum sur mesure', result['message'].lower())
+                if prompt.lower().startswith('how'):
+                    self.assertIn('doing', result['message'].lower())
+                else:
+                    self.assertIn('bien', result['message'].lower())
+                    self.assertIn('Greg', result['message'])
+
+    def test_composition_question_explains_single_essence_instead_of_reviewing_product(self):
+        history = [
+            {'role': 'user', 'content': 'propose moi un truc'},
+            {
+                'role': 'assistant',
+                'content': 'Je vous ai composé une création sur-mesure en flacon de 50 ml avec Oud Royal Boisé.',
+                'metadata': {
+                    'flacon_id': self.flacon_50.id,
+                    'quantite_demandee_ml': 50,
+                    'essences_pre_faites': [
+                        {'id': self.essence_oud.id, 'quantite_ml': 22.5},
+                    ],
+                    'ingredients_sur_mesure': [],
+                    'parfums_existants_recommandes': [],
+                },
+            },
+        ]
+        questions = (
+            'pourquoi une seule essence ??',
+            "non je demande pourquoi tu ne ma fourni que une seule essence dans la composition que tu as faite ??",
+        )
+        for prompt in questions:
+            with self.subTest(prompt=prompt):
+                result = recommander_local(prompt, history=history, client_info={'prenom': 'Greg'})
+                self.assertIn('22,5', result['message'])
+                self.assertIn('27,5', result['message'])
+                self.assertIn('45 %', result['message'])
+                self.assertIn('plusieurs essences', result['message'].lower())
+                self.assertNotIn('mon avis sur l’essence', result['message'].lower())
+                self.assertEqual(result['flacon_id'], 0)
+                self.assertEqual(result['essences_pre_faites'], [])
+
+        without_history = recommander_local('pourquoi une seule essence ?')
+        self.assertIn('pas le détail', without_history['message'].lower())
+        self.assertIn('plusieurs essences', without_history['message'].lower())
 
     def test_comparaison_deux_essences_et_deux_parfums(self):
         res_ess = recommander_local(
