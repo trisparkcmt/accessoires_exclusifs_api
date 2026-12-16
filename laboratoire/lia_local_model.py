@@ -3235,9 +3235,12 @@ def _answer_composition_question(
     return _build_empty_response(msg)
 
 
-def _is_olfactory_compatibility_question(prompt: str) -> bool:
+def _is_olfactory_compatibility_question(
+    prompt: str,
+    history: list[dict] | None = None,
+) -> bool:
     norm = normalize_text(prompt)
-    return any(
+    if any(
         cue in norm
         for cue in (
             'concurrence entre', 'concurrence des odeurs', 'concurrencer',
@@ -3248,7 +3251,238 @@ def _is_olfactory_compatibility_question(prompt: str) -> bool:
             'compete with each other', 'work well together', 'compatible together',
             'blend well', 'clash with',
         )
+    ):
+        return True
+
+    last_assistant = next(
+        (item for item in reversed(history or []) if item.get('role') == 'assistant'),
+        None,
     )
+    pending = ((last_assistant or {}).get('metadata') or {}).get('_lia_pending_question') or {}
+    if pending.get('type') != 'olfactory_formula_choice':
+        return False
+    if _is_pure_greeting_message(prompt) or _explicit_product_intent(prompt):
+        return False
+    return True
+
+
+def _select_custom_formula_for_compatibility(
+    prompt: str,
+    history: list[dict] | None,
+    saved_proposals: list[dict] | None,
+    lang: str,
+) -> tuple[dict, dict] | dict | None:
+    """Choisit la formule visée, ou prépare une clarification si plusieurs restent possibles."""
+    last_assistant = next(
+        (item for item in reversed(history or []) if item.get('role') == 'assistant'),
+        None,
+    )
+    pending = ((last_assistant or {}).get('metadata') or {}).get('_lia_pending_question') or {}
+    if pending.get('type') == 'olfactory_formula_choice':
+        options = pending.get('choices') or []
+        norm_answer = normalize_text(prompt)
+        selected_index = None
+        numeric = re.fullmatch(r'\s*(?:la\s+)?(\d+)(?:e|eme|er|ere)?\s*', norm_answer)
+        if numeric:
+            selected_index = int(numeric.group(1)) - 1
+        else:
+            ordinal_words = {
+                'premiere': 0, 'premier': 0, 'first': 0,
+                'deuxieme': 1, 'second': 1, 'seconde': 1, 'secondly': 1,
+                'troisieme': 2, 'third': 2,
+            }
+            for cue, index in ordinal_words.items():
+                if re.search(rf'\b{cue}\b', norm_answer):
+                    selected_index = index
+                    break
+            if selected_index is None:
+                name_matches = []
+                for index, option in enumerate(options):
+                    if any(
+                        normalize_text(name) in norm_answer
+                        for name in option.get('names', [])
+                    ):
+                        name_matches.append(index)
+                if len(name_matches) == 1:
+                    selected_index = name_matches[0]
+
+        if selected_index is not None and 0 <= selected_index < len(options):
+            option = options[selected_index]
+            metadata = option.get('metadata') or {}
+            return ({
+                'message': last_assistant or {},
+                'metadata': metadata,
+                'essence_lines': metadata.get('essences_pre_faites') or [],
+                'ids': [
+                    str(item.get('id') if isinstance(item, dict) else item)
+                    for item in (metadata.get('essences_pre_faites') or [])
+                    if (item.get('id') if isinstance(item, dict) else item)
+                ],
+                'names': option.get('names') or [],
+            }, {})
+
+        choices = [
+            f"{index}) {' et '.join(option.get('names') or [])}"
+            for index, option in enumerate(options, start=1)
+        ]
+        retry_text = (
+            f"Réponds par le numéro ou le nom de la formule : {' ; '.join(choices)}."
+            if lang == 'fr'
+            else f"Reply with the number or name of the formula: {'; '.join(choices)}."
+        )
+        return {
+            'message': retry_text,
+            '_lia_pending_question': pending,
+        }
+
+    source_messages = list(saved_proposals or []) + list(history or [])
+    formulas = []
+    seen_signatures = set()
+    all_essence_ids = set()
+
+    for message in source_messages:
+        if message.get('role') != 'assistant':
+            continue
+        kind, metadata = _extract_saved_proposal_from_assistant_msg(message)
+        if kind != 'custom' or not metadata:
+            continue
+        stored = metadata.get('_lia_saved_proposal')
+        merged = {**(stored if isinstance(stored, dict) else {}), **metadata}
+        essence_lines = merged.get('essences_pre_faites') or []
+        ids = [
+            str(item.get('id') if isinstance(item, dict) else item)
+            for item in essence_lines
+            if (item.get('id') if isinstance(item, dict) else item)
+        ]
+        all_essence_ids.update(ids)
+        quantities = tuple(sorted(
+            (str(item.get('id')), str(item.get('quantite_ml') or ''))
+            for item in essence_lines if isinstance(item, dict) and item.get('id')
+        ))
+        signature = (str(merged.get('flacon_id') or ''), quantities or tuple(sorted(ids)))
+        if signature in seen_signatures:
+            continue
+        seen_signatures.add(signature)
+        formulas.append({
+            'message': message,
+            'metadata': merged,
+            'essence_lines': essence_lines,
+            'ids': ids,
+            'names': [],
+        })
+
+    if not formulas:
+        return None
+
+    from catalogue.models import Essence
+
+    database_names = {
+        str(item.id): item.nom
+        for item in Essence.objects.filter(id__in=all_essence_ids).only('id', 'nom')
+    }
+    for formula in formulas:
+        snapshot = (formula['metadata'].get('snapshot') or {})
+        snapshot_essences = snapshot.get('essences_pre_faites') or []
+        snapshot_names = [
+            item.get('nom') or item.get('name')
+            for item in snapshot_essences if isinstance(item, dict)
+        ]
+        formula['names'] = list(dict.fromkeys(
+            name for name in [
+                *snapshot_names,
+                *(database_names.get(essence_id) for essence_id in formula['ids']),
+            ] if name
+        ))
+
+    norm = normalize_text(prompt)
+    # Un nom d'essence cité explicitement désigne la formule qui le contient.
+    named_matches = []
+    for formula in formulas:
+        name_match = any(
+            normalize_text(name) in norm
+            or any(
+                len(token) >= 5 and re.search(rf'\b{re.escape(token)}\b', norm)
+                for token in normalize_text(name).split()
+            )
+            for name in formula['names']
+        )
+        if name_match:
+            named_matches.append(formula)
+    if len(named_matches) == 1:
+        return named_matches[0], {}
+    if len(named_matches) > 1:
+        formulas_to_clarify = named_matches
+    else:
+        # Une contenance précise peut identifier une création parmi plusieurs.
+        volume_match = re.search(r'\b(\d{2,3})\s*ml\b', norm)
+        if volume_match:
+            target_volume = int(volume_match.group(1))
+            volume_matches = [
+                formula for formula in formulas
+                if int(formula['metadata'].get('quantite_demandee_ml') or 0) == target_volume
+            ]
+            if len(volume_matches) == 1:
+                return volume_matches[0], {}
+            formulas_to_clarify = volume_matches if len(volume_matches) > 1 else []
+        else:
+            formulas_to_clarify = []
+
+        if not formulas_to_clarify:
+            wants_first = any(cue in norm for cue in ('premiere formule', 'premiere composition', 'au debut', 'the first formula'))
+            wants_previous = any(cue in norm for cue in ('formule precedente', 'composition precedente', 'celle d avant', 'previous formula', 'earlier formula'))
+            wants_latest = any(cue in norm for cue in ('derniere formule', 'derniere composition', 'formule la plus recente', 'latest formula'))
+            if wants_first:
+                return formulas[0], {}
+            if wants_previous and len(formulas) >= 2:
+                return formulas[-2], {}
+            if wants_latest:
+                return formulas[-1], {}
+
+            last_assistant = next(
+                (item for item in reversed(history or []) if item.get('role') == 'assistant'),
+                None,
+            )
+            last_kind = _extract_saved_proposal_from_assistant_msg(last_assistant or {})[0]
+            if len(formulas) == 1 or last_kind == 'custom':
+                return formulas[-1], {}
+            formulas_to_clarify = formulas[-3:]
+
+    choices = []
+    for index, formula in enumerate(formulas_to_clarify, start=1):
+        names = ' et '.join(formula['names']) or ('essences non nommées' if lang == 'fr' else 'unnamed essences')
+        volume = formula['metadata'].get('quantite_demandee_ml')
+        volume_text = f" ({volume} ml)" if volume else ''
+        choices.append(f"{index}) {names}{volume_text}")
+    if lang == 'fr':
+        question = (
+            f"Je retrouve plusieurs formules possibles : {' ; '.join(choices)}. "
+            "Tu parles de laquelle ?"
+        )
+    else:
+        question = (
+            f"I found several possible formulas: {'; '.join(choices)}. "
+            "Which one do you mean?"
+        )
+    pending_choices = []
+    for formula in formulas_to_clarify:
+        metadata = formula['metadata']
+        pending_choices.append({
+            'names': formula['names'],
+            'metadata': {
+                'flacon_id': metadata.get('flacon_id') or 0,
+                'quantite_demandee_ml': metadata.get('quantite_demandee_ml') or 0,
+                'budget_max_fcfa': metadata.get('budget_max_fcfa') or 0,
+                'essences_pre_faites': formula['essence_lines'],
+            },
+        })
+    return {
+        'message': question,
+        '_lia_pending_question': {
+            'type': 'olfactory_formula_choice',
+            'question': question,
+            'choices': pending_choices,
+        },
+    }
 
 
 def _answer_olfactory_compatibility_question(
@@ -3260,11 +3494,18 @@ def _answer_olfactory_compatibility_question(
     saved_proposals: list[dict] | None = None,
 ) -> dict | None:
     """Analyse prudemment l'accord d'une formule précédente avec les données catalogue."""
-    if not _is_olfactory_compatibility_question(prompt):
+    if not _is_olfactory_compatibility_question(prompt, history):
         return None
 
-    proposal = _latest_saved_feedback_proposal(history, saved_proposals)
-    if not proposal or proposal[1] != 'custom':
+    selected_formula = _select_custom_formula_for_compatibility(
+        prompt, history, saved_proposals, lang
+    )
+    if isinstance(selected_formula, dict) and 'message' in selected_formula:
+        response = _build_empty_response(selected_formula['message'])
+        if selected_formula.get('_lia_pending_question'):
+            response['_lia_pending_question'] = selected_formula['_lia_pending_question']
+        return response
+    if not selected_formula:
         message = (
             "Je peux vérifier l’accord, mais je ne retrouve pas la composition sur mesure concernée dans cette conversation. Peux-tu me renvoyer les noms des essences ?"
             if lang == 'fr'
@@ -3272,7 +3513,8 @@ def _answer_olfactory_compatibility_question(
         )
         return _build_empty_response(message)
 
-    metadata = proposal[2]
+    formula, _ = selected_formula
+    metadata = formula['metadata']
     essence_lines = metadata.get('essences_pre_faites') or []
     essence_ids = [
         item.get('id') if isinstance(item, dict) else item

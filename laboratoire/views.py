@@ -224,9 +224,30 @@ def ia_recommandation(request):
         conversation.messages
         .exclude(id=user_msg.id)
         .order_by('-created_at', '-id')[:10]
-        .values('role', 'content', 'metadata')
+        .values('id', 'role', 'content', 'metadata')
     )
     history = list(reversed(list(history_qs)))
+    pending_assistant = next(
+        (message for message in reversed(history) if message.get('role') == 'assistant'),
+        None,
+    )
+    pending_question = (
+        ((pending_assistant or {}).get('metadata') or {}).get('_lia_pending_question')
+        if isinstance((pending_assistant or {}).get('metadata'), dict)
+        else None
+    )
+    if pending_assistant and '?' in str(pending_assistant.get('content') or ''):
+        # Relie la réponse courte (ex. « la deuxième », « oui », un budget) à
+        # la dernière question de l'assistant pour garder ce contexte en base.
+        user_msg.metadata = {
+            **(user_msg.metadata if isinstance(user_msg.metadata, dict) else {}),
+            '_lia_answer_to_question': {
+                'message_id': pending_assistant.get('id'),
+                'question': (pending_question or {}).get('question') or pending_assistant.get('content'),
+                'type': (pending_question or {}).get('type', 'conversation_followup'),
+            },
+        }
+        user_msg.save(update_fields=['metadata'])
     saved_proposals = []
     from laboratoire.lia_local_model import (
         _detect_proposal_recall,
@@ -236,7 +257,7 @@ def ia_recommandation(request):
     if (
         _is_proposal_feedback(prompt, history=history)
         or _detect_proposal_recall(prompt)
-        or _is_olfactory_compatibility_question(prompt)
+        or _is_olfactory_compatibility_question(prompt, history)
     ):
         for message in conversation.messages.filter(role='assistant').order_by('created_at', 'id'):
             metadata = message.metadata if isinstance(message.metadata, dict) else {}
@@ -291,6 +312,11 @@ def ia_recommandation(request):
     assistant_message = reponse_ia.get('message', 'Voici quelques recommandations :')
     # On garde tout le JSON LIA dans metadata (sauf le champ 'message' déjà dans content)
     assistant_metadata = {k: v for k, v in reponse_ia.items() if k != 'message'}
+    if '?' in str(assistant_message) and '_lia_pending_question' not in assistant_metadata:
+        assistant_metadata['_lia_pending_question'] = {
+            'type': 'conversation_followup',
+            'question': assistant_message,
+        }
     assistant_record = IAConversationMessage.objects.create(
         conversation=conversation,
         role='assistant',
