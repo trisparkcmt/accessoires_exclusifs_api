@@ -15,7 +15,7 @@ class Migration(migrations.Migration):
             field=models.BooleanField(default=False),
         ),
         migrations.AddField(
-            model_name='panierligneproduitfiniescence', name='vente_gros',
+            model_name='panierligneproduitfiniessence', name='vente_gros',
             field=models.BooleanField(default=False),
         ),
         migrations.AddField(
@@ -23,7 +23,7 @@ class Migration(migrations.Migration):
             field=models.BooleanField(default=False),
         ),
         migrations.AddField(
-            model_name='commandeproduitfiniescence', name='vente_gros',
+            model_name='commandeproduitfiniessence', name='vente_gros',
             field=models.BooleanField(default=False),
         ),
         migrations.CreateModel(
