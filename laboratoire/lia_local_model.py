@@ -637,9 +637,40 @@ def _explicitly_rejected_product_categories(text: str) -> set[str]:
 
 def _is_cancel_or_change_subject_request(text: str) -> bool:
     norm = normalize_text(text)
+    exact_cancel_phrases = {
+        'rien', 'non rien', 'rien merci', 'non merci', 'rien de plus',
+        'rien d autre', 'rien d autre merci', 'c est bon', 'ca ira',
+        'c est bon merci', 'non c est bon', 'non c est bon merci',
+        'c est tout', 'c est tout merci', 'finalement non',
+        'non merci finalement', 'on verra plus tard', 'pas maintenant',
+        'non pas maintenant', 'pas pour le moment', 'ca ira comme ca',
+        'ca suffit', 'pas besoin', 'je ne veux rien', 'je veux rien',
+        'je n en veux pas', 'j en veux pas', 'je n en ai pas besoin',
+        'j en ai pas besoin', 'j ai besoin de rien', 'laisse',
+        'laisse faire', 'laisse tomber', 'oublie', 'annule',
+        'never mind', 'nevermind', 'forget it', 'drop it', 'cancel it',
+        'nothing', 'nothing else', 'no thanks', 'no thank you',
+        'that is all', 'thats all', 'i am good', 'im good',
+        'i do not need anything', 'i dont need anything',
+        'i don t need anything', 'do nothing',
+    }
+    if norm in exact_cancel_phrases and '?' not in text:
+        return True
     cues = (
-        'laisse tomber', 'laissons tomber', 'laisse ca', 'oublie ca',
-        'oublions ca', 'arrete la', 'arretons la', 'stop', 'annule',
+        'laisse tomber', 'laissons tomber', 'laisse ca', 'non rien laisse',
+        'rien laisse', 'non rien', 'rien finalement', 'ne fais rien',
+        'fais rien', 'rien ne m interesse', 'rien ne m interesse',
+        'je ne veux rien', 'je veux rien', 'je n en veux pas', 'j en veux pas',
+        'j ai besoin de rien', 'je n en ai pas besoin', 'j en ai pas besoin',
+        'c est bon laisse', 'c est bon on arrete', 'on arrete',
+        'on laisse', 'on en reste la', 'pas la peine', 'pas besoin',
+        'finalement non', 'non merci finalement', 'on verra plus tard',
+        'pas maintenant', 'pas pour le moment', 'ca ira comme ca',
+        'not necessary', 'nothing else', 'nothing more', 'no need',
+        'not now', 'not right now', 'maybe later', 'we can leave it',
+        'i do not need anything', 'i dont need anything', 'i don t need anything',
+        'that is all', 'thats all', 'i am good', 'im good',
+        'oublie ca', 'oublions ca', 'arrete la', 'arretons la', 'stop', 'annule',
         'never mind', 'nevermind', 'forget it', 'drop it', 'cancel it',
         'forget accessories', 'forget the accessories', 'drop accessories',
         'stop accessories', 'forget that',
@@ -649,9 +680,32 @@ def _is_cancel_or_change_subject_request(text: str) -> bool:
     if not any(cue in norm for cue in cues) or '?' in text:
         return False
     # Une nouvelle demande explicite prend le dessus sur l'annulation de l'ancien fil.
-    return not _explicit_product_intent(text) and not any(
+    if _explicit_product_intent(text) or _is_alternative_proposal_request(text):
+        return False
+    # Une phrase peut arrêter l'ancienne proposition tout en donnant la
+    # nouvelle demande (« pas ça, mais plutôt une senteur vanillée »).
+    # Le segment positif après le marqueur de contraste doit être conservé.
+    if _has_positive_request_after_correction(norm):
+        return False
+    return not any(
         cue in norm for cue in ('livraison', 'paiement', 'commande', 'panier', 'adresse')
     )
+
+
+def _has_positive_request_after_correction(text: str) -> bool:
+    norm = normalize_text(text)
+    contrast_markers = (
+        ' mais ', ' plutot ', ' a la place ', ' par contre ',
+        ' instead ', ' rather ', ' but ', ' je veux ', ' je cherche ',
+        ' propose moi ', ' donne moi ', ' j aimerais ', ' je voudrais ',
+    )
+    padded = f" {norm} "
+    for marker in contrast_markers:
+        if marker in padded:
+            positive_part = padded.rsplit(marker, 1)[-1].strip()
+            if positive_part and _has_current_product_signal(positive_part):
+                return True
+    return False
 
 
 def _is_unrequested_proposal_correction(text: str) -> bool:
@@ -3994,6 +4048,7 @@ def recommander_local(
     client_info: dict | None = None,
     resume: str | None = None,
     saved_proposals: list[dict] | None = None,
+    conversation_state: dict | None = None,
 ) -> dict:
     """
     Point d'entrée principal du modèle local Lia.
@@ -4010,6 +4065,16 @@ def recommander_local(
         (item for item in reversed(history or []) if item.get('role') == 'assistant'),
         None,
     )
+    if conversation_state and not last_assistant_record:
+        # Reconstitue le dernier tour utile si l'historique a été élagué.
+        pending = conversation_state.get('pending_question')
+        if pending:
+            last_assistant_record = {
+                'role': 'assistant',
+                'content': pending.get('question', ''),
+                'metadata': {'_lia_pending_question': pending},
+            }
+            history = list(history or []) + [last_assistant_record]
     pending_question = (
         ((last_assistant_record or {}).get('metadata') or {}).get('_lia_pending_question') or {}
     )
@@ -4027,7 +4092,11 @@ def recommander_local(
         'diffuseur': 'de diffuseurs' if lang == 'fr' else 'diffusers',
         'accessoire': 'd’accessoires' if lang == 'fr' else 'accessories',
     }
-    if rejected_categories and not explicit_intent_current:
+    if (
+        rejected_categories
+        and not explicit_intent_current
+        and not _has_positive_request_after_correction(prompt_utilisateur)
+    ):
         rejected_label = ', '.join(category_labels[item] for item in sorted(rejected_categories))
         return _rejected_proposal_direction_response(rejected_categories, lang, rejected_label)
 
@@ -4037,6 +4106,7 @@ def recommander_local(
         and latest_proposal
         and _is_unrequested_proposal_correction(prompt_utilisateur)
         and not explicit_intent_current
+        and not _has_positive_request_after_correction(prompt_utilisateur)
     ):
         proposal_category = {
             'custom': 'parfum',

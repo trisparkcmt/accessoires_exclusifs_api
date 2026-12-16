@@ -147,27 +147,23 @@ def get_ia_conversation(request):
     if not request.session.session_key:
         request.session.create()
 
-    session_key = request.session.session_key
+    session_key = request.session.get('lia_conversation_key') or request.session.session_key
     client = None
     if getattr(request.user, 'is_authenticated', False) and hasattr(request.user, 'client'):
         client = request.user.client
 
-    if client:
-        # Tenter de récupérer la dernière conversation associée à ce client
-        conversation = IAConversation.objects.filter(client=client).order_by('-updated_at').first()
-        if not conversation:
-            import uuid
-            s_key = session_key
-            if IAConversation.objects.filter(session_key=s_key).exists():
-                s_key = f"client-{client.id}-{uuid.uuid4().hex[:8]}"
-            conversation = IAConversation.objects.create(session_key=s_key, client=client)
-    else:
-        conversation, _ = IAConversation.objects.get_or_create(
-            session_key=session_key,
-            defaults={'client': client}
-        )
-
-    if client and conversation.client is None:
+    conversation = IAConversation.objects.filter(session_key=session_key).first()
+    if conversation and client and conversation.client_id not in (None, client.id):
+        # Une clé de session ne doit jamais exposer l'historique d'un autre compte.
+        conversation = None
+    if conversation is None:
+        import uuid
+        s_key = session_key
+        if IAConversation.objects.filter(session_key=s_key).exists():
+            s_key = f"client-{client.id if client else 'anon'}-{uuid.uuid4().hex[:16]}"
+        conversation = IAConversation.objects.create(session_key=s_key, client=client)
+        request.session['lia_conversation_key'] = s_key
+    elif client and conversation.client_id is None:
         conversation.client = client
         conversation.save(update_fields=['client'])
 
@@ -227,6 +223,18 @@ def ia_recommandation(request):
         .values('id', 'role', 'content', 'metadata')
     )
     history = list(reversed(list(history_qs)))
+    conversation_state = conversation.state if isinstance(conversation.state, dict) else {}
+    if (
+        conversation_state.get('pending_question')
+        and not any(message.get('role') == 'assistant' for message in history)
+    ):
+        pending_from_state = conversation_state['pending_question']
+        history.append({
+            'id': conversation_state.get('last_message_id'),
+            'role': 'assistant',
+            'content': pending_from_state.get('question', ''),
+            'metadata': {'_lia_pending_question': pending_from_state},
+        })
     from laboratoire.lia_local_model import _is_clear_topic_switch
     is_topic_switch = _is_clear_topic_switch(prompt, history)
     pending_assistant = next(
@@ -237,10 +245,13 @@ def ia_recommandation(request):
         ((pending_assistant or {}).get('metadata') or {}).get('_lia_pending_question')
         if isinstance((pending_assistant or {}).get('metadata'), dict)
         else None
-    )
+    ) or conversation_state.get('pending_question')
     if (
-        pending_assistant
-        and '?' in str(pending_assistant.get('content') or '')
+        (pending_assistant or pending_question)
+        and (
+            '?' in str((pending_question or {}).get('question') or '')
+            or '?' in str((pending_assistant or {}).get('content') or '')
+        )
         and not is_topic_switch
     ):
         # Relie la réponse courte (ex. « la deuxième », « oui », un budget) à
@@ -248,8 +259,8 @@ def ia_recommandation(request):
         user_msg.metadata = {
             **(user_msg.metadata if isinstance(user_msg.metadata, dict) else {}),
             '_lia_answer_to_question': {
-                'message_id': pending_assistant.get('id'),
-                'question': (pending_question or {}).get('question') or pending_assistant.get('content'),
+                'message_id': (pending_assistant or {}).get('id') or conversation_state.get('last_message_id'),
+                'question': (pending_question or {}).get('question') or (pending_assistant or {}).get('content'),
                 'type': (pending_question or {}).get('type', 'conversation_followup'),
             },
         }
@@ -314,6 +325,7 @@ def ia_recommandation(request):
         client_info=client_info,
         resume=resume_existant or None,
         saved_proposals=saved_proposals,
+        conversation_state=conversation_state,
     )
     if "error" in reponse_ia:
         return Response(reponse_ia, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -334,6 +346,25 @@ def ia_recommandation(request):
         metadata=assistant_metadata,
     )
 
+    # État métier compact et explicite : la question en attente et la dernière
+    # proposition ne dépendent plus uniquement du texte généré par le modèle.
+    next_state = {
+        'pending_question': assistant_metadata.get('_lia_pending_question'),
+        'last_message_id': assistant_record.id,
+        'last_intent': assistant_metadata.get('intent'),
+        'last_proposal_message_id': assistant_record.id if assistant_metadata.get('_lia_saved_proposal') else None,
+        'rejected_categories': assistant_metadata.get('_lia_pending_question', {}).get('rejected_categories', [])
+        if isinstance(assistant_metadata.get('_lia_pending_question'), dict) else [],
+    }
+    from django.db import transaction
+    with transaction.atomic():
+        locked_conversation = IAConversation.objects.select_for_update().get(pk=conversation.pk)
+        latest_user_message_id = locked_conversation.messages.filter(role='user').order_by('-created_at', '-id').values_list('id', flat=True).first()
+        # Une réponse lente à une ancienne requête ne remplace pas l'état d'un tour commencé après.
+        if latest_user_message_id == user_msg.id:
+            locked_conversation.state = next_state
+            locked_conversation.save(update_fields=['state', 'updated_at'])
+
     # --- Mise à jour du résumé EN ARRIÈRE-PLAN (thread daemon) ---
     # Le client reçoit sa réponse immédiatement.
     # Le résumé est généré et sauvegardé après coup, sans bloquer.
@@ -347,11 +378,18 @@ def ia_recommandation(request):
             )
             messages_pour_resume.reverse()
             nouveau_resume = generer_resume_conversation(messages_pour_resume, resume_existant=resume_existant)
-            if summary_obj:
-                summary_obj.summary_text = nouveau_resume
-                summary_obj.save(update_fields=['summary_text', 'updated_at'])
-            else:
-                IAConversationSummary.objects.create(conversation=conversation, summary_text=nouveau_resume)
+            from django.db import transaction
+            with transaction.atomic():
+                locked_conversation = IAConversation.objects.select_for_update().get(pk=conversation.pk)
+                latest_message_id = locked_conversation.messages.order_by('-created_at', '-id').values_list('id', flat=True).first()
+                # Un résumé lent d'un ancien tour ne doit pas remplacer celui d'un tour plus récent.
+                if latest_message_id == assistant_record.id:
+                    summary, _ = IAConversationSummary.objects.select_for_update().get_or_create(
+                        conversation=locked_conversation,
+                        defaults={'summary_text': ''},
+                    )
+                    summary.summary_text = nouveau_resume
+                    summary.save(update_fields=['summary_text', 'updated_at'])
             print(f"[RESUME THREAD] Résumé mis à jour en BD pour conv #{conversation.id}.", flush=True)
         except Exception as e:
             print(f"[RESUME THREAD] Erreur (non bloquant): {e}", flush=True)
@@ -508,6 +546,18 @@ def ia_recommandation(request):
         )
         assistant_record.save(update_fields=['metadata'])
 
+    # La proposition rendue (avec les produits réellement validés en base)
+    # n'est complète qu'après le formatage de response_data ci-dessus.
+    next_state['last_proposal_message_id'] = (
+        assistant_record.id if assistant_metadata.get('_lia_saved_proposal') else None
+    )
+    with transaction.atomic():
+        locked_conversation = IAConversation.objects.select_for_update().get(pk=conversation.pk)
+        latest_user_message_id = locked_conversation.messages.filter(role='user').order_by('-created_at', '-id').values_list('id', flat=True).first()
+        if latest_user_message_id == user_msg.id:
+            locked_conversation.state = next_state
+            locked_conversation.save(update_fields=['state', 'updated_at'])
+
     print(f"<<< [VIEW ia_recommandation] Succes! Reponse finale envoyee: '{assistant_message[:120]}...'\n", flush=True)
     return Response(response_data)
 
@@ -559,13 +609,15 @@ def ia_conversations(request):
     if getattr(request.user, 'is_authenticated', False):
         from utilisateur.models import Client
         client, _ = Client.objects.get_or_create(user=request.user)
+        session_key = request.session.get('lia_conversation_key') or request.session.session_key
         messages_qs = IAConversationMessage.objects.filter(
-            conversation__client=client
+            conversation__client=client,
+            conversation__session_key=session_key,
         ).order_by('created_at').values('id', 'role', 'content', 'metadata', 'created_at')
         client_label = request.user.first_name or request.user.username
     else:
         # Utilisateur anonyme : messages de la session en cours uniquement
-        session_key = request.session.session_key
+        session_key = request.session.get('lia_conversation_key') or request.session.session_key
         if not session_key:
             return Response({'client': 'Anonyme', 'total_messages': 0, 'messages': []})
         try:

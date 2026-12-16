@@ -263,6 +263,7 @@ class IAConversation(models.Model):
         related_name='ia_conversations'
     )
     session_key = models.CharField(max_length=40, unique=True)
+    state = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

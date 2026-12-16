@@ -577,7 +577,7 @@ def _extract_json_from_text(text):
     return None
 
 
-def meubler_contexte_historique(history=None, client_info=None, resume=None):
+def meubler_contexte_historique(history=None, client_info=None, resume=None, conversation_state=None):
     """
     Construit le contexte à injecter dans le system prompt.
     Le résumé apporte le contexte ancien; les échanges récents restent la référence immédiate.
@@ -600,6 +600,13 @@ def meubler_contexte_historique(history=None, client_info=None, resume=None):
         contexte_parts.append(
             "Résumé du contexte plus ancien (condensé, potentiellement incomplet) :\n"
             f"{resume.strip()}"
+        )
+    if isinstance(conversation_state, dict) and conversation_state:
+        # L'état structuré est la référence pour les éléments en attente; le
+        # texte résumé reste utile mais peut être incomplet ou légèrement ancien.
+        contexte_parts.append(
+            "État structuré courant de la conversation :\n"
+            + json.dumps(conversation_state, ensure_ascii=False, separators=(',', ':'))
         )
     if history:
         recent_context = [
@@ -1491,6 +1498,7 @@ def demander_recommandation_ia(
     client_info=None,
     resume=None,
     saved_proposals=None,
+    conversation_state=None,
 ):
     """
     Envoie le prompt à l'IA avec Function Calling (Tools API) et ajuste automatiquement
@@ -1500,7 +1508,12 @@ def demander_recommandation_ia(
     - history : derniers messages bruts, toujours fournis pour comprendre le fil immédiat.
     """
     provider = os.environ.get('LLM_PROVIDER', getattr(settings, 'LLM_PROVIDER', 'gemini')).lower()
-    contexte_client_et_historique = meubler_contexte_historique(history=history, client_info=client_info, resume=resume)
+    contexte_client_et_historique = meubler_contexte_historique(
+        history=history,
+        client_info=client_info,
+        resume=resume,
+        conversation_state=conversation_state,
+    )
     from laboratoire.lia_local_model import (
         _detect_proposal_recall,
         _explicit_product_intent,
@@ -1622,6 +1635,7 @@ Tu DOIS obligatoirement renvoyer ta réponse finale sous la forme d'un objet JSO
             client_info=client_info,
             resume=resume,
             saved_proposals=saved_proposals,
+            conversation_state=conversation_state,
         )
         return json.dumps(res_local, ensure_ascii=False)
 
