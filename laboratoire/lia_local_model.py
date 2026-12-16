@@ -535,20 +535,53 @@ def _is_user_correction_or_dissatisfaction(text: str) -> bool:
         return False
     correction_cues = (
         'pas ca', 'c est pas ca', 'ce n est pas ca', 'pas ce que',
-        'tu ne comprends pas', 'tu comprends pas', 'tu m as pas compris', 'tu ma pas compris',
+        'tu ne comprends pas', 'tu comprends pas', 'tu n as pas bien compris',
+        'tu as mal compris', 'tu as pas compris', 'tu m as pas compris', 'tu ma pas compris',
         'tu te trompes', 'tu t es trompe', 'je t ai dit', 'je tai dit',
         'tu m as propose', 'tu ma proposer', 'pourquoi tu', 'n importe quoi',
+        'pas demande', 'pas dit', 'je voulais pas', 'je ne voulais pas', 'mais je veux',
+        'je veux pas de', 'je ne veux pas de', 'i do not want', 'i dont want',
         'rien a voir', 'mauvaise reponse', 'pas du tout', 'javais demande', 'j avais demande',
         'hors budget', 'pas un grand budget', 'trop cher', 'il ya pas', 'il y a pas',
         'non je veux', 'non je voulais', 'non plutot', 'non un ', 'non une ', 'non des ',
-        'not what i', 'you misunderstood', 'wrong', 'i asked for', 'no i want', 'no i meant',
+        'not what i', 'you misunderstood', 'you did not understand', 'wrong', 'i asked for', 'no i want', 'no i meant',
     )
     if any(p in norm for p in correction_cues):
         return True
     words = norm.split()
+    # Un refus seul est ambigu (« non » à une question), mais une correction
+    # suivie d'une catégorie explicite doit toujours remplacer l'ancien sujet.
     if words and words[0] in ('non', 'no') and len(words) >= 2:
         return True
     return False
+
+
+def _explicit_product_intent(text: str) -> str | None:
+    """Retourne la catégorie explicitement demandée dans le message courant."""
+    norm = normalize_text(text)
+    if any(cue in norm for cue in ('pret a l emploi', 'tout fait', 'deja prepare', 'deja fait', 'existant', 'ready made', 'ready to wear')):
+        return 'parfum_existant'
+    if any(cue in norm for cue in ('sur mesure', 'personnalise', 'composition', 'composer', 'creation', 'custom', 'bespoke')):
+        return 'parfum_sur_mesure'
+    category_cues = {
+        'diffuseur': ('diffuseur', 'diffuseurs', 'diffuser', 'diffusers'),
+        'accessoire': ('accessoire', 'accessoires', 'accessory', 'accessories', 'vaporisateur', 'coffret'),
+        'parfum': ('parfum', 'parfums', 'perfume', 'perfumes', 'fragrance', 'fragrances'),
+    }
+    mentions = [
+        (norm.rfind(cue), category)
+        for category, cues in category_cues.items()
+        for cue in cues
+        if norm.rfind(cue) >= 0
+    ]
+    if not mentions:
+        return None
+    category = max(mentions)[1]
+    if category == 'parfum':
+        if any(cue in norm for cue in ('deja fait', 'pret a l emploi', 'tout fait', 'en rayon', 'existant', 'ready made', 'ready to wear')):
+            return 'parfum_existant'
+        return 'parfum_sur_mesure'
+    return category
 
 
 def _is_complaint_without_corrected_intent(text: str) -> bool:
@@ -2568,6 +2601,8 @@ def _enrich_query_from_context(
     """
     norm = normalize_text(prompt)
     is_affirmative = _is_affirmative_followup(norm)
+    is_correction = _is_user_correction_or_dissatisfaction(prompt)
+    explicit_intent = _explicit_product_intent(prompt)
 
     # Extraire la dernière réponse de l'assistant (history prioritaire, sinon resume)
     last_assistant_raw = ''
@@ -2589,6 +2624,14 @@ def _enrich_query_from_context(
     if not last_assistant_norm and resume:
         last_assistant_raw = resume
         last_assistant_norm = normalize_text(resume)
+
+    # Les mots explicites du dernier message priment sur les recommandations
+    # mémorisées. Une correction de catégorie coupe aussi l'héritage du sujet.
+    if explicit_intent and is_correction:
+        intent = explicit_intent
+        return prompt, intent, constraints
+    if is_correction and not explicit_intent:
+        return prompt, 'discussion_generale', constraints
 
     is_refining_rejected_selection = any(
         phrase in last_assistant_norm
@@ -2952,7 +2995,41 @@ def recommander_local(
     prenom = ((client_info or {}).get('prenom') or '').strip()
     constraints = extraire_contraintes(prompt_utilisateur)
 
-    composition_answer = _answer_composition_question(
+    # Une correction explicite prime sur les propositions archivées du fil.
+    correction_intent = (
+        _explicit_product_intent(prompt_utilisateur)
+        if _is_user_correction_or_dissatisfaction(prompt_utilisateur)
+        else None
+    )
+    correction_sans_categorie = (
+        _is_user_correction_or_dissatisfaction(prompt_utilisateur)
+        and correction_intent is None
+    )
+
+    normalized_current = normalize_text(prompt_utilisateur)
+    last_assistant_message = next(
+        (m.get('content', '') for m in reversed(history or []) if m.get('role') == 'assistant'),
+        '',
+    )
+    if normalized_current in {'non', 'no'} and last_assistant_message:
+        last_norm = normalize_text(last_assistant_message)
+        if any(cue in last_norm for cue in ('diffuseur', 'parfum', 'accessoire', 'essence', 'souhaitez vous', 'voulez vous')):
+            message = (
+                'D’accord, je ne poursuis pas cette proposition. Que recherchez-vous plutôt : un parfum, un diffuseur ou un accessoire ?'
+                if lang == 'fr'
+                else 'Understood. I will stop that suggestion. What would you prefer: a perfume, a diffuser, or an accessory?'
+            )
+            return _build_empty_response(message)
+
+    if correction_sans_categorie:
+        message = (
+            'Désolée, j’ai mal compris. Tu cherchais un parfum sur mesure, un parfum déjà préparé, un diffuseur ou un accessoire ?'
+            if lang == 'fr'
+            else 'Sorry, I misunderstood. Were you looking for a custom perfume, a ready-made perfume, a diffuser, or an accessory?'
+        )
+        return _build_empty_response(message)
+
+    composition_answer = None if correction_sans_categorie else _answer_composition_question(
         prompt_utilisateur,
         history,
         lang,
@@ -2968,13 +3045,16 @@ def recommander_local(
         lang,
         prenom,
     )
-    if feedback_answer is not None:
+    if feedback_answer is not None and not correction_sans_categorie:
         return feedback_answer
 
     raw_intent, confidence, _ = clf.predict(prompt_utilisateur)
-    intent = _apply_intent_guardrails(prompt_utilisateur, raw_intent, confidence, constraints)
+    intent = correction_intent or _apply_intent_guardrails(prompt_utilisateur, raw_intent, confidence, constraints)
+    explicit_intent = _explicit_product_intent(prompt_utilisateur)
+    if explicit_intent and intent not in ('comparaison', 'avis_produit', 'aide_concept', 'salutation', 'remerciement'):
+        intent = explicit_intent
 
-    recalled_response = _resolve_recalled_proposal(
+    recalled_response = None if correction_intent else _resolve_recalled_proposal(
         prompt_utilisateur,
         history,
         constraints,

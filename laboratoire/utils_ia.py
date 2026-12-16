@@ -1514,7 +1514,29 @@ def demander_recommandation_ia(
     """
     provider = os.environ.get('LLM_PROVIDER', getattr(settings, 'LLM_PROVIDER', 'gemini')).lower()
     contexte_client_et_historique = meubler_contexte_historique(history=history, client_info=client_info, resume=resume)
-    from laboratoire.lia_local_model import _detect_proposal_recall, _is_proposal_feedback
+    from laboratoire.lia_local_model import (
+        _detect_proposal_recall,
+        _explicit_product_intent,
+        _is_proposal_feedback,
+        _is_user_correction_or_dissatisfaction,
+    )
+
+    explicit_intent = _explicit_product_intent(prompt_utilisateur)
+    is_correction = _is_user_correction_or_dissatisfaction(prompt_utilisateur)
+    correction_intent = (
+        explicit_intent
+        if is_correction
+        else None
+    )
+    current_norm = prompt_utilisateur.strip().lower()
+    last_assistant = next(
+        (m.get('content', '') for m in reversed(history or []) if m.get('role') == 'assistant'),
+        '',
+    )
+    contextual_bare_rejection = current_norm in {'non', 'no'} and any(
+        cue in last_assistant.lower()
+        for cue in ('diffuseur', 'parfum', 'accessoire', 'essence', 'souhaitez-vous', 'voulez-vous')
+    )
 
     force_local_proposal_recall = (
         _is_proposal_feedback(
@@ -1538,6 +1560,8 @@ def demander_recommandation_ia(
     system_prompt = f"""Tu es un expert parfumeur et conseiller de vente pour la boutique Accessoire Exclusif.
 {contexte_client_et_historique}
 Analyse la demande du client et utilise les OUTILS (Function Calling) mis à ta disposition si tu as besoin de chercher des produits, des parfums, des essences, des flacons ou des accessoires dans notre base de données.
+
+PRIORITÉ AU MESSAGE ACTUEL : si le client corrige une réponse ou nomme une nouvelle catégorie, cette demande remplace immédiatement l'ancien sujet. N'utilise pas une ancienne proposition mémorisée pour répondre à une correction. Si le client dit seulement « non » après une proposition, arrête cette proposition et demande ce qu'il souhaite plutôt.
 
 CONSIGNES STRICTES DE SELECTION ET LIMITATION DES PRODUITS (TRES IMPORTANT) :
 
@@ -1614,7 +1638,9 @@ Tu DOIS obligatoirement renvoyer ta réponse finale sous la forme d'un objet JSO
         'ollama': _appel_provider_ollama,
     }
 
-    primary_provider = 'local' if force_local_proposal_recall else provider
+    # Les corrections doivent être traitées par le routeur déterministe local :
+    # un modèle distant ne doit pas répéter une ancienne catégorie du contexte.
+    primary_provider = 'local' if force_local_proposal_recall or explicit_intent or is_correction or contextual_bare_rejection else provider
     if primary_provider == 'hf':
         primary_provider = 'huggingface'
 
@@ -1732,6 +1758,30 @@ Tu DOIS obligatoirement renvoyer ta réponse finale sous la forme d'un objet JSO
             "error": "L'IA a généré une réponse qui n'est pas un JSON valide.",
             "raw_response": reponse_texte,
         }
+
+    # Garde-fou de sortie : aucune recommandation d'une ancienne catégorie ne
+    # peut survivre lorsqu'un client corrige explicitement sa demande.
+    if correction_intent:
+        parsed.setdefault('message', '')
+        if correction_intent == 'diffuseur':
+            parsed.update({
+                'flacon_id': 0, 'essences_pre_faites': [], 'ingredients_sur_mesure': [],
+                'parfums_existants_recommandes': [], 'accessoires': [],
+            })
+        elif correction_intent == 'accessoire':
+            parsed.update({
+                'flacon_id': 0, 'essences_pre_faites': [], 'ingredients_sur_mesure': [],
+                'parfums_existants_recommandes': [], 'diffuseurs': [],
+            })
+        elif correction_intent == 'parfum_existant':
+            parsed.update({
+                'flacon_id': 0, 'essences_pre_faites': [], 'ingredients_sur_mesure': [],
+                'accessoires': [], 'diffuseurs': [],
+            })
+        elif correction_intent == 'parfum_sur_mesure':
+            parsed.update({'accessoires': [], 'diffuseurs': []})
+            if parsed.get('flacon_id') and parsed.get('essences_pre_faites'):
+                parsed['parfums_existants_recommandes'] = []
 
     # 1. Ajustement déterministe Python de la règle des 45% — UNIQUEMENT pour les créations sur mesure
     flacon_id_raw = parsed.get('flacon_id', 0)

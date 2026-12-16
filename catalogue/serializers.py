@@ -1159,7 +1159,6 @@ class FlaconSerializer(serializers.ModelSerializer):
     image_supp_2     = serializers.ImageField(required=False, allow_null=True)
     image_supp_3     = serializers.ImageField(required=False, allow_null=True)
     image_supp_4     = serializers.ImageField(required=False, allow_null=True)
-    video            = serializers.FileField(required=False, allow_null=True, validators=[validate_short_video])
     reference_sku    = serializers.CharField(required=False, allow_blank=True, allow_null=True)
 
     def validate_reference_sku(self, value):
