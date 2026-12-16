@@ -227,6 +227,8 @@ def ia_recommandation(request):
         .values('id', 'role', 'content', 'metadata')
     )
     history = list(reversed(list(history_qs)))
+    from laboratoire.lia_local_model import _is_clear_topic_switch
+    is_topic_switch = _is_clear_topic_switch(prompt, history)
     pending_assistant = next(
         (message for message in reversed(history) if message.get('role') == 'assistant'),
         None,
@@ -236,7 +238,11 @@ def ia_recommandation(request):
         if isinstance((pending_assistant or {}).get('metadata'), dict)
         else None
     )
-    if pending_assistant and '?' in str(pending_assistant.get('content') or ''):
+    if (
+        pending_assistant
+        and '?' in str(pending_assistant.get('content') or '')
+        and not is_topic_switch
+    ):
         # Relie la réponse courte (ex. « la deuxième », « oui », un budget) à
         # la dernière question de l'assistant pour garder ce contexte en base.
         user_msg.metadata = {

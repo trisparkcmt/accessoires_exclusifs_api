@@ -56,6 +56,7 @@ STOPWORDS_FR_EN = {
 
 FRENCH_CUES = {
     'bonjour', 'bonsoir', 'salut', 'coucou', 'merci', 'je', 'veux', 'voudrais', 'cherche',
+    'faim', 'soif',
     'souhaite', 'parfum', 'parfums', 'flacon', 'diffuseur', 'diffuseurs', 'accessoire',
     'accessoires', 'pour', 'avec', 'sans', 'femme', 'homme', 'mixte', 'doux', 'douce',
     'sucre', 'sucree', 'boise', 'boisee', 'frais', 'fraiche', 'floral', 'florale',
@@ -1650,9 +1651,16 @@ def _generer_reponse_discussion(prompt: str, lang: str, prenom: str = '') -> str
 
     if any(k in norm for k in ('fatigue', 'ennuie', 'chaud', 'triste', 'tired', 'bored')):
         return (
-            f"Je vous comprends tout à fait{appel}, j'espère que la suite de votre journée sera plus douce et reposante. Je reste là si vous avez simplement envie de discuter."
+            f"Cette remarque sort de mon domaine{appel} : je peux vous aider pour les parfums, les essences, les diffuseurs et les accessoires de la boutique."
             if lang == 'fr'
-            else f"I completely understand{appel}, and I hope the rest of your day feels much lighter and relaxing. I am right here if you just feel like chatting."
+            else f"That is outside my area{appel}. I can help with the store's perfumes, essences, diffusers, and accessories."
+        )
+
+    if any(k in norm for k in ('faim', 'hungry', 'soif', 'thirsty')):
+        return (
+            f"C’est hors de mon contexte{appel} : je peux vous aider pour les parfums, les essences, les diffuseurs et les accessoires de la boutique."
+            if lang == 'fr'
+            else f"That is outside my area{appel}. I can help with the store's perfumes, essences, diffusers, and accessories."
         )
 
     if any(k in norm for k in ('gentille', 'intelligente', 'super', 'nice', 'smart')):
@@ -3261,9 +3269,192 @@ def _is_olfactory_compatibility_question(
     pending = ((last_assistant or {}).get('metadata') or {}).get('_lia_pending_question') or {}
     if pending.get('type') != 'olfactory_formula_choice':
         return False
-    if _is_pure_greeting_message(prompt) or _explicit_product_intent(prompt):
+    return _pending_formula_choice_referenced(prompt, pending)
+
+
+def _pending_formula_choice_index(prompt: str, pending: dict) -> int | None:
+    """Reconnaît un numéro, un nom partiel ou une faute légère dans un choix de formule."""
+    options = pending.get('choices') or []
+    norm = normalize_text(prompt)
+    numeric = re.fullmatch(r'\s*(?:la\s+)?(\d+)(?:e|eme|er|ere)?\s*', norm)
+    if numeric:
+        index = int(numeric.group(1)) - 1
+        return index if 0 <= index < len(options) else None
+
+    ordinal_words = {
+        'premiere': 0, 'premier': 0, 'first': 0,
+        'deuxieme': 1, 'second': 1, 'seconde': 1, 'secondly': 1,
+        'troisieme': 2, 'third': 2,
+    }
+    for cue, index in ordinal_words.items():
+        if re.search(rf'\b{cue}\b', norm):
+            return index if index < len(options) else None
+
+    matching_indices = []
+    for index, option in enumerate(options):
+        if any(_name_mentioned_with_typo(prompt, name) for name in option.get('names', [])):
+            matching_indices.append(index)
+    return matching_indices[0] if len(matching_indices) == 1 else None
+
+
+def _pending_formula_choice_referenced(prompt: str, pending: dict) -> bool:
+    if _pending_formula_choice_index(prompt, pending) is not None:
+        return True
+    return any(
+        _name_mentioned_with_typo(prompt, name)
+        for option in (pending.get('choices') or [])
+        for name in option.get('names', [])
+    )
+
+
+def _name_mentioned_with_typo(text: str, name: str) -> bool:
+    """Repère un nom complet, un mot distinctif du nom ou une faute de frappe proche."""
+    norm_text = normalize_text(text)
+    norm_name = normalize_text(name)
+    if not norm_text or not norm_name:
         return False
-    return True
+    if norm_name in norm_text:
+        return True
+    text_tokens = [token for token in norm_text.split() if len(token) >= 4]
+    name_tokens = [token for token in norm_name.split() if len(token) >= 4]
+    for name_token in name_tokens:
+        if name_token in text_tokens:
+            return True
+        if any(
+            len(text_token) >= 5
+            and len(name_token) >= 5
+            and abs(len(text_token) - len(name_token)) <= 2
+            and SequenceMatcher(None, text_token, name_token).ratio() >= 0.80
+            for text_token in text_tokens
+        ):
+            return True
+    return False
+
+
+def _has_current_product_signal(
+    prompt: str,
+    constraints: dict | None = None,
+    history: list[dict] | None = None,
+) -> bool:
+    norm = normalize_text(prompt)
+    words = set(norm.split())
+    product_words = {
+        'parfum', 'parfums', 'perfume', 'perfumes', 'essence', 'essences',
+        'flacon', 'diffuseur', 'diffuseurs', 'accessoire', 'accessoires',
+        'huile', 'huiles', 'senteur', 'senteurs', 'odeur', 'odeurs',
+        'baccarat', 'vanille', 'vanilla', 'oud', 'musc', 'musk', 'ambre',
+        'amber', 'jasmin', 'rose',
+        'prix', 'combien', 'cout', 'coût', 'stock', 'disponible',
+        'composition', 'compatible', 'compatibilite', 'accord',
+        'tenir', 'longtemps', 'note', 'notes',
+        'blend', 'melanger', 'melange', 'mixture',
+        'boise', 'floral', 'fruite', 'frais', 'sucre', 'doux', 'douce',
+        'fort', 'forte', 'intense', 'leger', 'legere', 'masculin',
+        'feminin', 'mixte', 'soir', 'jour', 'maison', 'voiture',
+        'boutique', 'commande', 'commandes', 'panier', 'livraison',
+        'paiement', 'payer', 'site', 'adresse', 'horaire', 'horaires',
+        'telephone', 'contact',
+    }
+    constraints = constraints or {}
+    return bool(
+        words & product_words
+        or _explicit_product_intent(prompt)
+        or _is_olfactory_compatibility_question(prompt)
+        or _is_composition_blend_request(prompt)
+        or _is_affirmative_followup(norm)
+        or _detect_proposal_recall(prompt)
+        or _is_proposal_feedback(prompt, history=history)
+        or any(constraints.get(key) for key in (
+            'budget_max_fcfa', 'budget_non_precise', 'quantite_demandee_ml',
+            'genre', 'intensite', 'exclusions', 'occasion',
+        ))
+    )
+
+
+def _is_off_scope_personal_message(prompt: str) -> bool:
+    norm = normalize_text(prompt)
+    return (
+        not _has_current_product_signal(prompt)
+        and any(cue in norm for cue in (
+            'jai faim', 'j ai faim', 'faim', 'hungry',
+            'jai soif', 'j ai soif', 'soif', 'thirsty',
+            'je m ennuie', 'ennuie', 'i am bored', 'im bored',
+            'je suis fatigue', 'fatigue', 'tired', 'je suis triste', 'triste',
+            'i feel sad', 'it is hot', 'il fait chaud',
+        ))
+    )
+
+
+def _out_of_context_reply(lang: str, prenom: str = '') -> str:
+    appel = f" {prenom}" if prenom else ''
+    if lang == 'fr':
+        return (
+            f"Cette demande est hors du contexte de Numba AI{appel}. "
+            "Je peux vous aider avec les parfums, les essences, les diffuseurs, "
+            "les accessoires et les services de la boutique."
+        )
+    return (
+        f"That request is outside Numba AI's scope{appel}. "
+        "I can help with the store's perfumes, essences, diffusers, accessories, and services."
+    )
+
+
+def _is_clear_topic_switch(
+    prompt: str,
+    history: list[dict] | None = None,
+    classifier: LiaNaiveBayesIntentClassifier | None = None,
+    constraints: dict | None = None,
+) -> bool:
+    """Évite de rattacher une nouvelle demande générale à une ancienne question produit."""
+    if _has_current_product_signal(prompt, constraints, history):
+        return False
+    norm = normalize_text(prompt)
+    if not norm:
+        return False
+    if _is_off_scope_personal_message(prompt):
+        return True
+    is_correction = _is_user_correction_or_dissatisfaction(prompt)
+    asks_standalone_why = norm.startswith(('pourquoi ', 'why ')) and '?' in prompt
+    if is_correction and not asks_standalone_why:
+        return False
+
+    last_assistant = next(
+        (item for item in reversed(history or []) if item.get('role') == 'assistant'),
+        None,
+    )
+    pending = ((last_assistant or {}).get('metadata') or {}).get('_lia_pending_question') or {}
+    if pending.get('type') == 'olfactory_formula_choice':
+        if _pending_formula_choice_referenced(prompt, pending):
+            return False
+
+    if (
+        '?' in (last_assistant or {}).get('content', '')
+        and '?' not in prompt
+        and len(norm.split()) <= 4
+    ):
+        # Une réponse courte à une question du conseiller reste rattachée au fil;
+        # les changements de sujet explicites sont détectés plus haut.
+        return False
+
+    if classifier is None:
+        data = get_loaded_model()
+        classifier = LiaNaiveBayesIntentClassifier.from_dict(data.get('classifier', {}))
+    predicted_intent, confidence, _ = classifier.predict(prompt)
+    current_intent = _apply_intent_guardrails(
+        prompt, predicted_intent, confidence, constraints or extraire_contraintes(prompt)
+    )
+    if current_intent in {'salutation', 'remerciement', 'discussion_generale'}:
+        return True
+
+    question_words = (
+        'qui ', 'quoi ', 'que ', 'quel ', 'quelle ', 'quels ', 'quelles ',
+        'pourquoi ', 'comment ', 'ou ', 'quand ', 'where ', 'what ', 'who ',
+        'why ', 'how ', 'when ',
+    )
+    return (
+        ('?' in prompt or norm.startswith(question_words))
+        and current_intent in {'aide_concept', 'avis_produit', 'comparaison'}
+    )
 
 
 def _select_custom_formula_for_compatibility(
@@ -3280,31 +3471,7 @@ def _select_custom_formula_for_compatibility(
     pending = ((last_assistant or {}).get('metadata') or {}).get('_lia_pending_question') or {}
     if pending.get('type') == 'olfactory_formula_choice':
         options = pending.get('choices') or []
-        norm_answer = normalize_text(prompt)
-        selected_index = None
-        numeric = re.fullmatch(r'\s*(?:la\s+)?(\d+)(?:e|eme|er|ere)?\s*', norm_answer)
-        if numeric:
-            selected_index = int(numeric.group(1)) - 1
-        else:
-            ordinal_words = {
-                'premiere': 0, 'premier': 0, 'first': 0,
-                'deuxieme': 1, 'second': 1, 'seconde': 1, 'secondly': 1,
-                'troisieme': 2, 'third': 2,
-            }
-            for cue, index in ordinal_words.items():
-                if re.search(rf'\b{cue}\b', norm_answer):
-                    selected_index = index
-                    break
-            if selected_index is None:
-                name_matches = []
-                for index, option in enumerate(options):
-                    if any(
-                        normalize_text(name) in norm_answer
-                        for name in option.get('names', [])
-                    ):
-                        name_matches.append(index)
-                if len(name_matches) == 1:
-                    selected_index = name_matches[0]
+        selected_index = _pending_formula_choice_index(prompt, pending)
 
         if selected_index is not None and 0 <= selected_index < len(options):
             option = options[selected_index]
@@ -3326,9 +3493,11 @@ def _select_custom_formula_for_compatibility(
             for index, option in enumerate(options, start=1)
         ]
         retry_text = (
-            f"Réponds par le numéro ou le nom de la formule : {' ; '.join(choices)}."
+            f"Je n'ai pas réussi à reconnaître ta réponse. Tu peux répondre par le numéro "
+            f"ou citer une essence de la formule, même avec une petite faute : {' ; '.join(choices)}."
             if lang == 'fr'
-            else f"Reply with the number or name of the formula: {'; '.join(choices)}."
+            else f"I could not match that answer. Reply with the number or name an essence "
+            f"in the formula, even with a small typo: {'; '.join(choices)}."
         )
         return {
             'message': retry_text,
@@ -3398,14 +3567,7 @@ def _select_custom_formula_for_compatibility(
     # Un nom d'essence cité explicitement désigne la formule qui le contient.
     named_matches = []
     for formula in formulas:
-        name_match = any(
-            normalize_text(name) in norm
-            or any(
-                len(token) >= 5 and re.search(rf'\b{re.escape(token)}\b', norm)
-                for token in normalize_text(name).split()
-            )
-            for name in formula['names']
-        )
+        name_match = any(_name_mentioned_with_typo(prompt, name) for name in formula['names'])
         if name_match:
             named_matches.append(formula)
     if len(named_matches) == 1:
@@ -3673,11 +3835,35 @@ def recommander_local(
 
     lang = detecter_langue(prompt_utilisateur)
     prenom = ((client_info or {}).get('prenom') or '').strip()
+    if _is_off_scope_personal_message(prompt_utilisateur):
+        return _build_empty_response(_out_of_context_reply(lang, prenom))
     constraints = extraire_contraintes(prompt_utilisateur)
+    raw_intent, confidence, _ = clf.predict(prompt_utilisateur)
+    intent_preview = _apply_intent_guardrails(
+        prompt_utilisateur, raw_intent, confidence, constraints
+    )
+    last_assistant_record = next(
+        (item for item in reversed(history or []) if item.get('role') == 'assistant'),
+        None,
+    )
+    pending_question = (
+        ((last_assistant_record or {}).get('metadata') or {}).get('_lia_pending_question') or {}
+    )
+    pending_formula_reference = (
+        pending_question.get('type') == 'olfactory_formula_choice'
+        and _pending_formula_choice_referenced(prompt_utilisateur, pending_question)
+    )
+    topic_switch = _is_clear_topic_switch(
+        prompt_utilisateur, history, classifier=clf, constraints=constraints
+    )
+    if topic_switch and intent_preview not in {'salutation', 'remerciement'}:
+        return _build_empty_response(_out_of_context_reply(lang, prenom))
     pending_product_context = None
     normalized_pending_reply = normalize_text(prompt_utilisateur)
     if (
-        not _is_pure_greeting_message(prompt_utilisateur)
+        not topic_switch
+        and not pending_formula_reference
+        and not _is_pure_greeting_message(prompt_utilisateur)
         and not _is_user_correction_or_dissatisfaction(prompt_utilisateur)
         and not _explicit_product_intent(prompt_utilisateur)
         and normalized_pending_reply not in {'merci', 'merci beaucoup', 'thanks', 'thank you', 'thank you very much'}
@@ -3767,6 +3953,8 @@ def recommander_local(
         _is_user_correction_or_dissatisfaction(prompt_utilisateur)
         and correction_intent is None
         and not feedback_proposal
+        and not pending_formula_reference
+        and not topic_switch
     )
 
     normalized_current = normalize_text(prompt_utilisateur)
@@ -3800,7 +3988,7 @@ def recommander_local(
         )
         return _build_empty_response(message)
 
-    compatibility_answer = None if correction_sans_categorie else _answer_olfactory_compatibility_question(
+    compatibility_answer = None if (correction_sans_categorie or topic_switch) else _answer_olfactory_compatibility_question(
         prompt_utilisateur,
         history,
         lang,
@@ -3811,7 +3999,7 @@ def recommander_local(
     if compatibility_answer is not None:
         return compatibility_answer
 
-    composition_answer = None if correction_sans_categorie else _answer_composition_question(
+    composition_answer = None if (correction_sans_categorie or topic_switch) else _answer_composition_question(
         prompt_utilisateur,
         history,
         lang,
@@ -3831,8 +4019,7 @@ def recommander_local(
     if feedback_answer is not None and not correction_sans_categorie:
         return feedback_answer
 
-    raw_intent, confidence, _ = clf.predict(prompt_utilisateur)
-    intent = feedback_intent or correction_intent or _apply_intent_guardrails(prompt_utilisateur, raw_intent, confidence, constraints)
+    intent = feedback_intent or correction_intent or intent_preview
     explicit_intent = _explicit_product_intent(prompt_utilisateur)
     if explicit_intent and not feedback_proposal and intent not in ('comparaison', 'avis_produit', 'aide_concept', 'salutation', 'remerciement'):
         intent = explicit_intent
@@ -3849,9 +4036,12 @@ def recommander_local(
     if recalled_response is not None:
         return recalled_response
 
-    effective_prompt, intent, constraints = _enrich_query_from_context(
-        effective_feedback_prompt, intent, constraints, history, resume
-    )
+    if topic_switch:
+        effective_prompt = prompt_utilisateur
+    else:
+        effective_prompt, intent, constraints = _enrich_query_from_context(
+            effective_feedback_prompt, intent, constraints, history, resume
+        )
     if pending_product_context:
         pending_intent, previous_request_texts = pending_product_context
         intent = pending_intent
@@ -3901,37 +4091,6 @@ def recommander_local(
 
     # 1bis. Discussion simple / hors-vente sans recommandation produit
     if intent == 'discussion_generale':
-        feature_set = extract_features(prompt_utilisateur)
-        known_feature_ratio = (
-            sum(1 for feature in feature_set if feature in clf.idf) / len(feature_set)
-            if feature_set else 0.0
-        )
-        known_request_words = {
-            'parfum', 'parfums', 'perfume', 'fragrance', 'essence', 'flacon',
-            'diffuseur', 'diffuseurs', 'accessoire', 'vaporisateur', 'budget',
-            'acheter', 'commander', 'recommander', 'senteur', 'senteurs',
-        }
-        if (
-            not _is_social_wellbeing_question(normalize_text(prompt_utilisateur))
-            and
-            len(normalize_text(prompt_utilisateur).split()) >= 2
-            and known_feature_ratio < 0.45
-            and not (set(normalize_text(prompt_utilisateur).split()) & known_request_words)
-        ):
-            msg = (
-                "Je ne suis pas sûr d'avoir compris votre demande. Cherchez-vous un parfum sur mesure, un parfum prêt à l'emploi, un diffuseur ou autre chose ?"
-                if lang == 'fr'
-                else "I am not sure I understood. Are you looking for a custom perfume, a ready-made perfume, a diffuser, or something else?"
-            )
-            return _build_empty_response(msg)
-        last_assistant_norm = normalize_text(last_assistant_message)
-        if 'je suis la pour discuter avec vous en toute simplicite' in last_assistant_norm:
-            message = (
-                f"Je suis toujours là{' ' + prenom if prenom else ''}. Tu voulais me demander quelque chose en particulier ?"
-                if lang == 'fr'
-                else "I am still here. Was there something in particular you wanted to ask?"
-            )
-            return _build_empty_response(message)
         return _build_empty_response(_generer_reponse_discussion(prompt_utilisateur, lang, prenom))
 
     # 2. Remerciements / Au revoir

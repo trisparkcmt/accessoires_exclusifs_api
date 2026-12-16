@@ -1507,6 +1507,8 @@ def demander_recommandation_ia(
         _is_composition_blend_request,
         _is_social_wellbeing_answer,
         _is_social_wellbeing_question,
+        _is_clear_topic_switch,
+        _is_off_scope_personal_message,
         _is_proposal_feedback,
         _is_user_correction_or_dissatisfaction,
     )
@@ -1633,10 +1635,13 @@ Tu DOIS obligatoirement renvoyer ta réponse finale sous la forme d'un objet JSO
     # Les corrections doivent être traitées par le routeur déterministe local :
     # un modèle distant ne doit pas répéter une ancienne catégorie du contexte.
     social_exchange = _is_social_wellbeing_question(prompt_utilisateur) or _is_social_wellbeing_answer(prompt_utilisateur, history)
+    topic_switch = _is_clear_topic_switch(prompt_utilisateur, history)
+    off_scope_personal_message = _is_off_scope_personal_message(prompt_utilisateur)
     composition_blend_request = _is_composition_blend_request(prompt_utilisateur)
     pending_question_reply = (
         '?' in last_assistant
         and not social_exchange
+        and not topic_switch
         and normalize_search_text(prompt_utilisateur) not in {
             'merci', 'merci beaucoup', 'thanks', 'thank you', 'thank you very much',
         }
@@ -1670,7 +1675,7 @@ Tu DOIS obligatoirement renvoyer ta réponse finale sous la forme d'un objet JSO
         and any(cue in normalized_catalog_prompt for cue in ('budget', 'illimite', 'illimité', 'grand', 'gros', 'fcfa', 'xaf', 'franc'))
     )
     needs_catalog_lookup = needs_catalog_lookup or is_budget_followup
-    primary_provider = 'local' if force_local_proposal_recall or explicit_intent or is_correction or contextual_bare_rejection or social_exchange or composition_blend_request or needs_catalog_lookup or pending_question_reply else provider
+    primary_provider = 'local' if force_local_proposal_recall or explicit_intent or is_correction or contextual_bare_rejection or social_exchange or topic_switch or off_scope_personal_message or composition_blend_request or needs_catalog_lookup or pending_question_reply else provider
     if primary_provider == 'hf':
         primary_provider = 'huggingface'
 
