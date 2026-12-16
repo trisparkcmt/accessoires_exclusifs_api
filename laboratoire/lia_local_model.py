@@ -347,6 +347,18 @@ def extraire_contraintes(prompt: str) -> dict:
             'haut de gamme', 'premium', 'most expensive', 'high end',
         )
     )
+    high_budget_cue = any(
+        phrase in norm
+        for phrase in (
+            'grand budget', 'tres grand budget', 'gros budget', 'budget eleve',
+            'budget confortable', 'budget genereux', 'budget important',
+            'large budget', 'big budget', 'generous budget', 'budget is no problem',
+            'je peux mettre le prix', 'peu importe le prix',
+        )
+    )
+    # À partir de 50 000 FCFA, traiter le budget comme confortable pour
+    # une création sur mesure et chercher le meilleur accord qui y tient.
+    high_numeric_budget = budget_max_fcfa >= 50000
     price_limit_cue = bool(
         re.search(
             r'\b(?:prix|price)\s+(?:maximum|maximal|max|limite)\b'
@@ -379,6 +391,7 @@ def extraire_contraintes(prompt: str) -> dict:
         'prefer_largest_flacon': wants_largest_flacon,
         'prefer_expensive_essences': not low_budget and (
             reset_budget or wants_largest_flacon or premium_cue
+            or high_budget_cue or high_numeric_budget
         ),
         'nombre_essences': nombre_essences,
     }
@@ -1216,18 +1229,24 @@ def _select_essence_blend(
         return None
 
     best_score = candidates[0]['score']
+    maximize_price = prefer_expensive or (budget_max > 0 and not prefer_cheap)
+    relevance_ratio = 0.65 if maximize_price else 0.20
     relevant = [
         candidate for candidate in candidates
-        if best_score <= 0.3 or candidate['score'] >= best_score * 0.2
+        if best_score <= 0.3 or candidate['score'] >= best_score * relevance_ratio
     ]
     by_relevance = relevant[:8]
+    # Les budgets testent les références les plus chères sur tout le catalogue
+    # pertinent; limiter la combinaison à 48 éléments quand 3 essences sont
+    # demandées évite une explosion du nombre de permutations.
+    by_price_limit = 48 if required_count == 3 else 128
     by_price = sorted(
         relevant,
         key=lambda item: (
-            -item['prix_par_ml'] if prefer_expensive else item['prix_par_ml'],
+            -item['prix_par_ml'] if maximize_price else item['prix_par_ml'],
             -item['score'],
         ),
-    )[:4]
+    )[:by_price_limit]
     pool_by_id = {candidate['id']: candidate for candidate in (*by_relevance, *by_price)}
     pool = list(pool_by_id.values())
 
@@ -1264,9 +1283,7 @@ def _select_essence_blend(
             )
             if prefer_cheap:
                 key = (average_price, -average_score, total_cost)
-            elif budget_max > 0 and not prefer_expensive:
-                key = (total_cost, -average_score, size)
-            elif prefer_expensive:
+            elif maximize_price:
                 key = (-average_price, -average_score, total_cost)
             else:
                 key = (-average_score, total_cost, -size)
@@ -1307,6 +1324,16 @@ def _compose_custom_perfume(
     low_budget = bool(constraints.get('low_budget'))
     prefer_largest = bool(constraints.get('prefer_largest_flacon'))
     prefer_expensive = bool(constraints.get('prefer_expensive_essences')) and not low_budget
+    prompt_norm = normalize_text(prompt)
+    prefer_cheap_essences = any(
+        cue in prompt_norm
+        for cue in (
+            'le moins cher', 'la moins chere', 'le moins couteux', 'la moins couteuse',
+            'moins cher possible', 'prix le plus bas', 'les moins chers',
+            'pas cher', 'moins cher', 'economique', 'abordable',
+            'cheapest', 'least expensive', 'lowest price', 'as cheap as possible', 'affordable',
+        )
+    )
     required_essences = constraints.get('nombre_essences')
 
     def choisir_accord(candidates, volume, budget_essences=0):
@@ -1314,13 +1341,13 @@ def _compose_custom_perfume(
         # client en demande un nombre précis, on respecte ce nombre strictement.
         blend = _select_essence_blend(
             candidates, volume, budget_max=budget_essences,
-            prefer_expensive=prefer_expensive, prefer_cheap=low_budget,
+            prefer_expensive=prefer_expensive, prefer_cheap=prefer_cheap_essences,
             required_count=required_essences or 2,
         )
         if blend is None and required_essences is None:
             blend = _select_essence_blend(
                 candidates, volume, budget_max=budget_essences,
-                prefer_expensive=prefer_expensive, prefer_cheap=low_budget,
+                prefer_expensive=prefer_expensive, prefer_cheap=prefer_cheap_essences,
                 required_count=1,
             )
         return blend
