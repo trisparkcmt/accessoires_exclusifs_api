@@ -3,6 +3,7 @@ from rest_framework.routers import DefaultRouter
 from laboratoire.views import (
     ParfumPersonnaliseViewSet,
     EssencePersonnaliseeViewSet,
+    CouleurParfumViewSet,
     ia_recommandation,
     ia_conversations,
     vider_resume,
@@ -13,6 +14,7 @@ from catalogue.urls import lab_urlpatterns
 router = DefaultRouter()
 router.register(r'parfums-perso', ParfumPersonnaliseViewSet, basename='parfumpersonnalise')
 router.register(r'essences-perso', EssencePersonnaliseeViewSet, basename='essencepersonnalisee')
+router.register(r'couleurs-parfum', CouleurParfumViewSet, basename='couleurparfum')
 
 urlpatterns = [
     path('ia-recommandation/', ia_recommandation, name='ia-recommandation'),

@@ -26,6 +26,7 @@ MANIFEST_FIELDS = (
     "marque",
     "prix_unitaire",
     "stock_quantite",
+    "seuil_alerte_stock",
     "description",
     "images",
     "materiau",
@@ -43,25 +44,14 @@ MANIFEST_FIELDS = (
 )
 
 
-def _file_sha256(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as source_file:
-        for chunk in iter(lambda: source_file.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _unique_images(source_dir):
-    """Retourne les photos, en ignorant les copies binaires comme les fichiers '(1)'."""
-    unique_by_hash = {}
+    """Chaque photo est une fiche indépendante, même les copies identiques."""
+    images = []
     for path in sorted(source_dir.rglob("*")):
         if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS:
             continue
-        file_hash = _file_sha256(path)
-        current = unique_by_hash.get(file_hash)
-        if current is None or ("(1)" in current.name and "(1)" not in path.name):
-            unique_by_hash[file_hash] = path
-    return sorted(unique_by_hash.values())
+        images.append(path)
+    return images
 
 
 def _write_template(source_dir, manifest_path, overwrite=False):
@@ -81,8 +71,12 @@ def _write_template(source_dir, manifest_path, overwrite=False):
         writer.writeheader()
         for image_path in images:
             writer.writerow({
+                "reference_sku": f"NUMBA-DIFF-{hashlib.sha256(image_path.relative_to(source_dir).as_posix().encode('utf-8')).hexdigest()[:12].upper()}",
+                "nom": f"Diffuseur NUMBA {image_path.stem}",
                 "marque": "NUMBA",
-                "stock_quantite": "0",
+                "prix_unitaire": "15000",
+                "stock_quantite": "5",
+                "seuil_alerte_stock": "1",
                 "images": image_path.relative_to(source_dir).as_posix(),
                 "est_connecte": "false",
                 "a_jeux_de_lumiere": "false",
@@ -143,7 +137,7 @@ def _validate_manifest(source_dir, manifest_path):
             if sku in seen_skus:
                 raise CommandError(f"Ligne {row_number}: référence dupliquée: {sku}.")
             if name.casefold() in seen_names:
-                raise CommandError(f"Ligne {row_number}: nom dupliqué: {name}.")
+                raise CommandError(f"Ligne {row_number}: nom dupliqué: {name}. Chaque photo doit avoir un nom distinct.")
             seen_skus.add(sku)
             seen_names.add(name.casefold())
 
@@ -160,6 +154,9 @@ def _validate_manifest(source_dir, manifest_path):
                 raise CommandError(f"Ligne {row_number}: stock_quantite doit être un entier.") from exc
             if stock < 0:
                 raise CommandError(f"Ligne {row_number}: stock_quantite ne peut pas être négatif.")
+            alert_threshold = _parse_optional_int(row.get("seuil_alerte_stock"), "seuil_alerte_stock", row_number)
+            if alert_threshold is None:
+                raise CommandError(f"Ligne {row_number}: seuil_alerte_stock est obligatoire.")
 
             image_paths = []
             for relative_path in (row.get("images") or "").split(";"):
@@ -205,6 +202,7 @@ def _validate_manifest(source_dir, manifest_path):
                 "marque": brand,
                 "prix_unitaire": price,
                 "stock_quantite": stock,
+                "seuil_alerte_stock": alert_threshold,
                 "description": (row.get("description") or "").strip(),
                 "images": image_paths,
                 "materiau": (row.get("materiau") or "").strip(),
@@ -245,8 +243,8 @@ class Command(BaseCommand):
                 raise CommandError("Utilise --write-template seul, puis complète le CSV avant --apply.")
             count = _write_template(source_dir, manifest_path, overwrite=options["force_template"])
             self.stdout.write(self.style.SUCCESS(
-                f"Manifeste créé: {manifest_path} ({count} images distinctes). "
-                "Regroupe dans une même cellule images les vues du même modèle; la première sera principale."
+                f"Manifeste créé: {manifest_path} ({count} photos, une par diffuseur). "
+                "Chaque photo, y compris les copies identiques, correspond à une fiche distincte."
             ))
             return
 
@@ -287,6 +285,7 @@ class Command(BaseCommand):
                             "marque": product["marque"],
                             "prix_unitaire": product["prix_unitaire"],
                             "stock_quantite": product["stock_quantite"],
+                            "seuil_alerte_stock": product["seuil_alerte_stock"],
                             "actif": product["actif"],
                         },
                     )
@@ -294,7 +293,7 @@ class Command(BaseCommand):
                         key: value
                         for key, value in product.items()
                         if key in {
-                            "nom", "marque", "prix_unitaire", "stock_quantite", "description",
+                            "nom", "marque", "prix_unitaire", "stock_quantite", "seuil_alerte_stock", "description",
                             "materiau", "couleur", "dimensions", "poids_grammes",
                             "type_technologie", "capacite_reservoir_ml", "type_alimentation",
                             "nombre_vitesses", "est_connecte", "surface_couverture_m2",
@@ -302,15 +301,14 @@ class Command(BaseCommand):
                         }
                     }
                     values.update(image_names)
+                    for field_name in IMAGE_FIELDS[1:]:
+                        if field_name not in image_names and getattr(diffuseur, field_name).name:
+                            setattr(diffuseur, field_name, "")
+                            changed_fields.append(field_name)
                     changed_fields = []
                     for field_name, value in values.items():
                         if getattr(diffuseur, field_name) != value:
                             setattr(diffuseur, field_name, value)
-                            changed_fields.append(field_name)
-
-                    for field_name in IMAGE_FIELDS[1:]:
-                        if field_name not in image_names and getattr(diffuseur, field_name).name:
-                            setattr(diffuseur, field_name, "")
                             changed_fields.append(field_name)
 
                     if changed_fields:

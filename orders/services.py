@@ -101,7 +101,7 @@ def extraire_lignes_commande(commande):
     for lp in commande.lignes_parfums.select_related('parfum').all():
         contenance = f" ({lp.parfum.contenance_ml} ml)" if (lp.parfum and lp.parfum.contenance_ml) else ""
         lignes.append({
-            'type': 'Parfum',
+            'type': 'Parfum en gros' if lp.vente_gros else 'Parfum',
             'nom': f"{lp.nom_snapshot}{contenance}",
             'quantite': lp.quantite,
             'prix_unitaire': lp.prix_unitaire_snapshot,
@@ -122,11 +122,21 @@ def extraire_lignes_commande(commande):
     for le in commande.lignes_produit_fini_essence.select_related('produit_fini_essence__essence').all():
         taille = f" ({le.produit_fini_essence.taille_ml} ml)" if (le.produit_fini_essence and le.produit_fini_essence.taille_ml) else ""
         lignes.append({
-            'type': 'Essence',
+            'type': 'Huile en gros' if le.vente_gros else 'Essence',
             'nom': f"{le.nom_snapshot}{taille}",
             'quantite': le.quantite,
             'prix_unitaire': le.prix_unitaire_snapshot,
             'sous_total': le.sous_total,
+        })
+
+    # 3 bis. Formats d'essence en vrac vendus en gros
+    for ligne in commande.lignes_formats_gros_essence.all():
+        lignes.append({
+            'type': 'Essence en gros',
+            'nom': f"{ligne.nom_snapshot} ({ligne.volume_ml_snapshot} ml)",
+            'quantite': ligne.quantite,
+            'prix_unitaire': ligne.prix_unitaire_snapshot,
+            'sous_total': ligne.sous_total,
         })
 
     # 4. Diffuseurs de parfum

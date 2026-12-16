@@ -11,18 +11,38 @@ from rest_framework.response import Response
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.filters import SearchFilter, OrderingFilter
 
-from .models import ParfumPersonnalise, EssencePersonnalisee, IAConversation, IAConversationMessage, IAConversationSummary
+from .models import ParfumPersonnalise, EssencePersonnalisee, IAConversation, IAConversationMessage, IAConversationSummary, CouleurParfum
 from .serializers import (
     ParfumPersonnaliseSerializer,
     EssencePersonnaliseeSerializer,
     ParfumLabSerializer,
     EssenceLabSerializer,
     AccessoireLabSerializer,
+    CouleurParfumSerializer,
 )
 from .permissions import IsCreatorOrReadOnly
 from catalogue.pagination import StandardPagination
 from catalogue.models import Parfum, Essence, Accessoire, Flacon, Ingredient
 from .utils_ia import demander_recommandation_ia, generer_resume_conversation
+from utilisateur.permissions import IsSuperadminOrActiveServeuse
+
+
+class CouleurParfumViewSet(viewsets.ModelViewSet):
+    """Catalogue des couleurs personnalisables. Lecture publique, gestion admin/serveuse."""
+    serializer_class = CouleurParfumSerializer
+    queryset = CouleurParfum.objects.all()
+    pagination_class = None
+
+    def get_permissions(self):
+        if self.action in ['list', 'retrieve']:
+            return [AllowAny()]
+        return [IsAuthenticated(), IsSuperadminOrActiveServeuse()]
+
+    def get_queryset(self):
+        queryset = CouleurParfum.objects.all()
+        if self.action in ['list', 'retrieve'] and not (self.request.user.is_authenticated and (self.request.user.is_staff or self.request.user.is_superuser or getattr(getattr(getattr(self.request.user, 'client', None), 'serveuse', None), 'actif', False))):
+            queryset = queryset.filter(actif=True)
+        return queryset
 
 
 

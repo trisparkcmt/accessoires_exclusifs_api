@@ -48,8 +48,14 @@ class Panier(models.Model):
         total_produit_fini_essence = sum(ligne.sous_total for ligne in self.lignes_produit_fini_essence.all())
         total_essence_personnalisee = sum(ligne.sous_total for ligne in self.lignes_essence_personnalisee.all())
         total_diffuseurs = sum(ligne.sous_total for ligne in self.lignes_diffuseurs.all())
+        total_formats_gros = sum(ligne.sous_total for ligne in self.lignes_formats_gros_essence.all())
         
-        self.sous_total = total_parfums + total_persos + total_accessoires + total_produit_fini_essence + total_essence_personnalisee + total_diffuseurs
+        self.sous_total = total_parfums + total_persos + total_accessoires + total_produit_fini_essence + total_essence_personnalisee + total_diffuseurs + total_formats_gros
+        base_remisable = (
+            sum(line.sous_total for line in self.lignes_parfums.filter(vente_gros=False))
+            + sum(line.sous_total for line in self.lignes_produit_fini_essence.filter(vente_gros=False))
+            + total_persos + total_accessoires + total_essence_personnalisee + total_diffuseurs
+        )
         
         # Recalculate discount: verify promo code validity and reapply discount
         self.remise_montant = Decimal('0')
@@ -80,11 +86,11 @@ class Panier(models.Model):
             if promo_admin and self.client and usage_unique_ok and promo_admin.clients_autorises.filter(pk=self.client.pk).exists():
                 self.prestataire = None
                 self.remise_pourcentage = promo_admin.reduction_pourcentage
-                self.remise_montant = self.sous_total * (self.remise_pourcentage / 100)
+                self.remise_montant = base_remisable * (self.remise_pourcentage / 100)
             elif prestataire:
                 self.prestataire = prestataire
                 self.remise_pourcentage = prestataire.reduction_client_pourcentage
-                self.remise_montant = self.sous_total * (self.remise_pourcentage / 100)
+                self.remise_montant = base_remisable * (self.remise_pourcentage / 100)
             else:
                 # Code promo invalide, expiré, déjà utilisé ou non autorisé
                 self.code_promo_applique = ""
@@ -93,7 +99,7 @@ class Panier(models.Model):
             # Apply prestataire discount if no promo code
             if self.prestataire.statut == 'actif':
                 self.remise_pourcentage = self.prestataire.reduction_client_pourcentage
-                self.remise_montant = self.sous_total * (self.remise_pourcentage / 100)
+                self.remise_montant = base_remisable * (self.remise_pourcentage / 100)
             else:
                 self.prestataire = None
         
@@ -107,6 +113,7 @@ class PanierLigneParfum(models.Model):
     parfum = models.ForeignKey('catalogue.Parfum', on_delete=models.CASCADE)
     
     quantite = models.IntegerField(default=1, validators=[MinValueValidator(1)])
+    vente_gros = models.BooleanField(default=False)
     prix_unitaire_snapshot = models.DecimalField(max_digits=10, decimal_places=2)
     sous_total = models.DecimalField(max_digits=10, decimal_places=2)
     
@@ -124,12 +131,29 @@ class PanierLigneProduitFiniEssence(models.Model):
     produit_fini_essence = models.ForeignKey('catalogue.ProduitFiniEssence', on_delete=models.CASCADE)
 
     quantite = models.IntegerField(default=1, validators=[MinValueValidator(1)])
+    vente_gros = models.BooleanField(default=False)
     prix_unitaire_snapshot = models.DecimalField(max_digits=10, decimal_places=2)
     sous_total = models.DecimalField(max_digits=10, decimal_places=2)
     
     class Meta:
         db_table = 'panier_ligne_produit_fini_essence'
     
+    def save(self, *args, **kwargs):
+        self.sous_total = self.prix_unitaire_snapshot * self.quantite
+        super().save(*args, **kwargs)
+
+
+class PanierLigneFormatGrosEssence(models.Model):
+    panier = models.ForeignKey('orders.Panier', on_delete=models.CASCADE, related_name='lignes_formats_gros_essence')
+    format_gros = models.ForeignKey('catalogue.FormatGrosEssence', on_delete=models.PROTECT, related_name='lignes_panier')
+    quantite = models.IntegerField(default=1, validators=[MinValueValidator(1)])
+    prix_unitaire_snapshot = models.DecimalField(max_digits=12, decimal_places=2)
+    sous_total = models.DecimalField(max_digits=12, decimal_places=2)
+
+    class Meta:
+        db_table = 'panier_ligne_format_gros_essence'
+        constraints = [models.UniqueConstraint(fields=['panier', 'format_gros'], name='uniq_panier_format_gros_essence')]
+
     def save(self, *args, **kwargs):
         self.sous_total = self.prix_unitaire_snapshot * self.quantite
         super().save(*args, **kwargs)
@@ -303,12 +327,18 @@ class Commande(models.Model):
         total_produits_finis = sum(ligne.sous_total for ligne in self.lignes_produit_fini_essence.all())
         total_essences_perso = sum(ligne.sous_total for ligne in self.lignes_essence_personnalisee.all())
         total_diffuseurs = sum(ligne.sous_total for ligne in self.lignes_diffuseurs.all())
+        total_formats_gros = sum(ligne.sous_total for ligne in self.lignes_formats_gros_essence.all())
         
-        self.sous_total = total_parfums + total_persos + total_accessoires + total_produits_finis + total_essences_perso + total_diffuseurs
+        self.sous_total = total_parfums + total_persos + total_accessoires + total_produits_finis + total_essences_perso + total_diffuseurs + total_formats_gros
+        base_remisable = (
+            sum(line.sous_total for line in self.lignes_parfums.filter(vente_gros=False))
+            + sum(line.sous_total for line in self.lignes_produit_fini_essence.filter(vente_gros=False))
+            + total_persos + total_accessoires + total_essences_perso + total_diffuseurs
+        )
 
         
         if self.prestataire:
-            self.remise_code_promo = self.sous_total * (self.prestataire.reduction_client_pourcentage / 100)
+            self.remise_code_promo = base_remisable * (self.prestataire.reduction_client_pourcentage / 100)
             montant_apres_remise = self.sous_total - self.remise_code_promo
             self.commission_montant = montant_apres_remise * (self.prestataire.taux_commission / 100)
         elif self.code_promo_utilise:
@@ -324,7 +354,7 @@ class Commande(models.Model):
                 ).exclude(pk=self.pk).exclude(statut='annulée').exists()
                 
             if promo_admin and self.client and usage_unique_ok and promo_admin.clients_autorises.filter(pk=self.client.pk).exists():
-                self.remise_code_promo = self.sous_total * (promo_admin.reduction_pourcentage / 100)
+                self.remise_code_promo = base_remisable * (promo_admin.reduction_pourcentage / 100)
             else:
                 self.remise_code_promo = Decimal('0')
             self.commission_montant = Decimal('0')
@@ -381,6 +411,14 @@ class Commande(models.Model):
                     DiffuseurParfum.objects.filter(pk=ligne.diffuseur_id).update(
                         stock_quantite=F('stock_quantite') + ligne.quantite
                     )
+                ligne.mouvement_stock_genere = False
+                ligne.save(update_fields=['mouvement_stock_genere'])
+
+        for ligne in self.lignes_formats_gros_essence.all():
+            if ligne.mouvement_stock_genere and ligne.format_gros:
+                ligne.format_gros.essence.restituer_lots(
+                    Decimal(str(ligne.quantite)) * Decimal(str(ligne.volume_ml_snapshot))
+                )
                 ligne.mouvement_stock_genere = False
                 ligne.save(update_fields=['mouvement_stock_genere'])
 
@@ -525,6 +563,16 @@ class Commande(models.Model):
                             stock_quantite=F('stock_quantite') - ligne.quantite
                         )
                         ligne.prix_achat_total_snapshot = Decimal(str(ligne.quantite)) * (diffuseur.prix_achat or Decimal('0'))
+                    ligne.mouvement_stock_genere = True
+                    ligne.save(update_fields=['mouvement_stock_genere', 'prix_achat_total_snapshot'])
+
+            for ligne in self.lignes_formats_gros_essence.all():
+                if not ligne.mouvement_stock_genere and ligne.format_gros:
+                    quantite_ml = Decimal(str(ligne.quantite)) * Decimal(str(ligne.volume_ml_snapshot))
+                    prelevements = ligne.format_gros.essence.prelever_lots(quantite_ml)
+                    ligne.prix_achat_total_snapshot = sum(
+                        qte_ml * (lot.prix_achat_par_ml or Decimal('0')) for lot, qte_ml in prelevements
+                    )
                     ligne.mouvement_stock_genere = True
                     ligne.save(update_fields=['mouvement_stock_genere', 'prix_achat_total_snapshot'])
 
@@ -934,6 +982,7 @@ class CommandeLigneParfum(models.Model):
     parfum = models.ForeignKey('catalogue.Parfum', on_delete=models.SET_NULL, null=True, related_name='commandes_lignes')
     nom_snapshot = models.CharField(max_length=200)
     quantite = models.IntegerField(validators=[MinValueValidator(1)])
+    vente_gros = models.BooleanField(default=False)
     prix_unitaire_snapshot = models.DecimalField(max_digits=10, decimal_places=2)
     remise_ligne = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     sous_total = models.DecimalField(max_digits=10, decimal_places=2)
@@ -953,6 +1002,7 @@ class CommandeProduitFiniEssence(models.Model):
     produit_fini_essence = models.ForeignKey('catalogue.ProduitFiniEssence', on_delete=models.SET_NULL, null=True, related_name='commandes_lignes')
     nom_snapshot = models.CharField(max_length=200)
     quantite = models.IntegerField(validators=[MinValueValidator(1)])
+    vente_gros = models.BooleanField(default=False)
     prix_unitaire_snapshot = models.DecimalField(max_digits=10, decimal_places=2)
     remise_ligne = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     sous_total = models.DecimalField(max_digits=10, decimal_places=2)
@@ -964,6 +1014,25 @@ class CommandeProduitFiniEssence(models.Model):
     
     def save(self, *args, **kwargs):
         self.sous_total = (self.prix_unitaire_snapshot - self.remise_ligne) * self.quantite
+        super().save(*args, **kwargs)
+
+
+class CommandeLigneFormatGrosEssence(models.Model):
+    commande = models.ForeignKey('orders.Commande', on_delete=models.CASCADE, related_name='lignes_formats_gros_essence')
+    format_gros = models.ForeignKey('catalogue.FormatGrosEssence', on_delete=models.PROTECT, related_name='lignes_commande')
+    nom_snapshot = models.CharField(max_length=200)
+    volume_ml_snapshot = models.PositiveIntegerField()
+    quantite = models.IntegerField(validators=[MinValueValidator(1)])
+    prix_unitaire_snapshot = models.DecimalField(max_digits=12, decimal_places=2)
+    prix_achat_total_snapshot = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    sous_total = models.DecimalField(max_digits=12, decimal_places=2)
+    mouvement_stock_genere = models.BooleanField(default=False)
+
+    class Meta:
+        db_table = 'commande_ligne_format_gros_essence'
+
+    def save(self, *args, **kwargs):
+        self.sous_total = self.prix_unitaire_snapshot * self.quantite
         super().save(*args, **kwargs)
 
 

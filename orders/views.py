@@ -20,6 +20,7 @@ from orders.models import (
     PanierLigneParfumPerso, 
     PanierLigneProduitFiniEssence, 
     PanierLigneEssencePersonnalisee,
+    PanierLigneFormatGrosEssence,
     Commande,
     Facture,
     CodePromoAdmin
@@ -30,6 +31,7 @@ from orders.serializers import (
     AjouterParfumSerializer,
     AjouterAccessoireSerializer,
     AjouterProduitFiniEssenceSerializer,
+    AjouterFormatGrosEssenceSerializer,
     AjouterEssencePersonnaliseeSerializer,
     AjouterParfumPersoLabSerializer,
     PanierSerializer,
@@ -52,6 +54,32 @@ def generate_cmd_code(length=4):
     chars = string.ascii_uppercase + string.digits
     code = ''.join(random.choice(chars) for _ in range(length))
     return f"CMD-{code}"
+
+
+def verifier_mode_panier(panier, vente_gros):
+    """Empêche le mélange simple/gros si l'option globale est désactivée."""
+    from catalogue.models import VenteGrosConfig
+    config = VenteGrosConfig.get_solo()
+    if config.autoriser_panier_mixte:
+        return None
+    has_gros = (
+        panier.lignes_parfums.filter(vente_gros=True).exists()
+        or panier.lignes_produit_fini_essence.filter(vente_gros=True).exists()
+        or panier.lignes_formats_gros_essence.exists()
+    )
+    has_simple = (
+        panier.lignes_parfums.filter(vente_gros=False).exists()
+        or panier.lignes_produit_fini_essence.filter(vente_gros=False).exists()
+        or panier.lignes_accessoires.exists()
+        or panier.lignes_parfums_perso.exists()
+        or panier.lignes_essence_personnalisee.exists()
+        or panier.lignes_diffuseurs.exists()
+    )
+    if vente_gros and has_simple:
+        return Response({'panier': 'Le panier mixte est désactivé : retirez les achats simples avant d’ajouter du gros.'}, status=status.HTTP_400_BAD_REQUEST)
+    if not vente_gros and has_gros:
+        return Response({'panier': 'Le panier mixte est désactivé : retirez les achats en gros avant d’ajouter un achat simple.'}, status=status.HTTP_400_BAD_REQUEST)
+    return None
 
 
 class PanierDetailView(APIView):
@@ -81,15 +109,22 @@ class AjouterParfumView(APIView):
         panier_id = serializer.validated_data.get('panier_id')
         parfum = serializer.validated_data['parfum_obj']
         quantite = serializer.validated_data['quantite']
+        vente_gros = serializer.validated_data.get('vente_gros', False)
+        from catalogue.models import prix_unitaire_avec_palier_gros
         
         with transaction.atomic():
             panier = get_or_create_panier(request, panier_id)
+            mode_error = verifier_mode_panier(panier, vente_gros)
+            if mode_error:
+                return mode_error
+            prix_unitaire = prix_unitaire_avec_palier_gros(parfum, quantite, parfum.prix_actuel)[0] if vente_gros else parfum.prix_actuel
             
             ligne, created = PanierLigneParfum.objects.get_or_create(
                 panier=panier,
                 parfum=parfum,
+                vente_gros=vente_gros,
                 defaults={
-                    'prix_unitaire_snapshot': parfum.prix_actuel,
+                    'prix_unitaire_snapshot': prix_unitaire,
                     'quantite': quantite,
                     'sous_total': parfum.prix_actuel * quantite
                 }
@@ -103,7 +138,7 @@ class AjouterParfumView(APIView):
                         status=status.HTTP_400_BAD_REQUEST
                     )
                 ligne.quantite = total_quantite
-                ligne.prix_unitaire_snapshot = parfum.prix_actuel
+                ligne.prix_unitaire_snapshot = prix_unitaire_avec_palier_gros(parfum, total_quantite, parfum.prix_actuel)[0] if vente_gros else parfum.prix_actuel
                 ligne.save()
             
             panier.recalculer_total()
@@ -127,6 +162,9 @@ class AjouterAccessoireView(APIView):
         
         with transaction.atomic():
             panier = get_or_create_panier(request, panier_id)
+            mode_error = verifier_mode_panier(panier, False)
+            if mode_error:
+                return mode_error
             
             ligne, created = PanierLigneAccessoire.objects.get_or_create(
                 panier=panier,
@@ -167,15 +205,22 @@ class AjouterProduitFiniEssenceView(APIView):
         panier_id = serializer.validated_data.get('panier_id')
         produit = serializer.validated_data['produit_fini_essence_obj']
         quantite = serializer.validated_data['quantite']
+        vente_gros = serializer.validated_data.get('vente_gros', False)
+        from catalogue.models import prix_unitaire_avec_palier_gros
         
         with transaction.atomic():
             panier = get_or_create_panier(request, panier_id)
+            mode_error = verifier_mode_panier(panier, vente_gros)
+            if mode_error:
+                return mode_error
+            prix_unitaire = prix_unitaire_avec_palier_gros(produit, quantite, produit.prix_actuel)[0] if vente_gros else produit.prix_actuel
             
             ligne, created = PanierLigneProduitFiniEssence.objects.get_or_create(
                 panier=panier,
                 produit_fini_essence=produit,
+                vente_gros=vente_gros,
                 defaults={
-                    'prix_unitaire_snapshot': produit.prix_actuel,
+                    'prix_unitaire_snapshot': prix_unitaire,
                     'quantite': quantite,
                     'sous_total': produit.prix_actuel * quantite
                 }
@@ -190,11 +235,49 @@ class AjouterProduitFiniEssenceView(APIView):
                         status=status.HTTP_400_BAD_REQUEST
                     )
                 ligne.quantite = total_quantite
-                ligne.prix_unitaire_snapshot = produit.prix_actuel
+                ligne.prix_unitaire_snapshot = prix_unitaire_avec_palier_gros(produit, total_quantite, produit.prix_actuel)[0] if vente_gros else produit.prix_actuel
                 ligne.save()
             
             panier.recalculer_total()
             
+        return Response(PanierSerializer(panier, context={'request': request}).data, status=status.HTTP_200_OK)
+
+
+class AjouterFormatGrosEssenceView(APIView):
+    """Ajoute un format d’essence en gros au panier public du client."""
+    permission_classes = [AllowAny]
+
+    def post(self, request, *args, **kwargs):
+        serializer = AjouterFormatGrosEssenceSerializer(data=request.data, context={'request': request})
+        serializer.is_valid(raise_exception=True)
+        panier_id = serializer.validated_data.get('panier_id')
+        format_gros = serializer.validated_data['format_gros_obj']
+        quantite = serializer.validated_data['quantite']
+        from catalogue.models import prix_unitaire_avec_palier_gros
+
+        with transaction.atomic():
+            panier = get_or_create_panier(request, panier_id)
+            mode_error = verifier_mode_panier(panier, True)
+            if mode_error:
+                return mode_error
+            ligne, created = PanierLigneFormatGrosEssence.objects.get_or_create(
+                panier=panier,
+                format_gros=format_gros,
+                defaults={
+                    'quantite': quantite,
+                    'prix_unitaire_snapshot': prix_unitaire_avec_palier_gros(format_gros, quantite, format_gros.prix_unitaire)[0],
+                    'sous_total': Decimal('0'),
+                },
+            )
+            if not created:
+                total_quantite = ligne.quantite + quantite
+                volume_total = Decimal(str(total_quantite)) * Decimal(str(format_gros.volume_ml))
+                if format_gros.essence.stock_total_ml() < volume_total:
+                    return Response({'quantite': f"Stock insuffisant : {format_gros.essence.stock_total_ml()} ml disponibles."}, status=status.HTTP_400_BAD_REQUEST)
+                ligne.quantite = total_quantite
+                ligne.prix_unitaire_snapshot = prix_unitaire_avec_palier_gros(format_gros, total_quantite, format_gros.prix_unitaire)[0]
+                ligne.save()
+            panier.recalculer_total()
         return Response(PanierSerializer(panier, context={'request': request}).data, status=status.HTTP_200_OK)
 
 
@@ -207,16 +290,19 @@ class CommanderCompositionDirecteView(APIView):
     def post(self, request, *args, **kwargs):
         serializer = CommanderCompositionDirecteSerializer(data=request.data, context={'request': request})
         serializer.is_valid(raise_exception=True)
+
+        panier_id = serializer.validated_data.get('panier_id')
+        panier = get_or_create_panier(request, panier_id)
+        mode_error = verifier_mode_panier(panier, False)
+        if mode_error:
+            return mode_error
         
         parfum_perso = serializer.save()
         
-        panier_id = serializer.validated_data.get('panier_id')
         quantite = serializer.validated_data.get('quantite', 1)
         note_client = serializer.validated_data.get('note_client', '')
         
         with transaction.atomic():
-            panier = get_or_create_panier(request, panier_id)
-            
             ligne, created = PanierLigneParfumPerso.objects.get_or_create(
                 panier=panier,
                 parfum_personnalise=parfum_perso,
@@ -275,6 +361,9 @@ class AjouterParfumPersoLabView(APIView):
 
         with transaction.atomic():
             panier = get_or_create_panier(request, panier_id)
+            mode_error = verifier_mode_panier(panier, False)
+            if mode_error:
+                return mode_error
 
             ligne, created = PanierLigneParfumPerso.objects.get_or_create(
                 panier=panier,
@@ -325,6 +414,9 @@ class AjouterEssencePersonnaliseeView(APIView):
         
         with transaction.atomic():
             panier = get_or_create_panier(request, panier_id)
+            mode_error = verifier_mode_panier(panier, False)
+            if mode_error:
+                return mode_error
             
             ligne, created = PanierLigneEssencePersonnalisee.objects.get_or_create(
                 panier=panier,
@@ -353,6 +445,7 @@ class PanierLigneDetailView(APIView):
     - 'parfum'
     - 'accessoire'
     - 'produit-fini-essence'
+    - 'format-gros-essence'
     - 'parfum-personnalise'
     - 'essence-personnalisee'
     """
@@ -365,6 +458,8 @@ class PanierLigneDetailView(APIView):
             return PanierLigneAccessoire, PanierLigneAccessoire.objects.filter(id=ligne_id, panier=panier).first()
         elif type_ligne == 'produit-fini-essence':
             return PanierLigneProduitFiniEssence, PanierLigneProduitFiniEssence.objects.filter(id=ligne_id, panier=panier).first()
+        elif type_ligne == 'format-gros-essence':
+            return PanierLigneFormatGrosEssence, PanierLigneFormatGrosEssence.objects.filter(id=ligne_id, panier=panier).first()
         elif type_ligne == 'parfum-personnalise':
             return PanierLigneParfumPerso, PanierLigneParfumPerso.objects.filter(id=ligne_id, panier=panier).first()
         elif type_ligne == 'essence-personnalisee':
@@ -404,12 +499,33 @@ class PanierLigneDetailView(APIView):
             quantite_ml = Decimal(str(quantite)) * Decimal(str(ligne.produit_fini_essence.taille_ml))
             if ligne.produit_fini_essence.essence.stock_total_ml() < quantite_ml:
                 return Response({"quantite": f"Stock d'essence insuffisant pour {ligne.produit_fini_essence.essence.nom}."}, status=status.HTTP_400_BAD_REQUEST)
+        elif type_ligne == 'format-gros-essence':
+            volume = Decimal(str(quantite)) * Decimal(str(ligne.format_gros.volume_ml))
+            if ligne.format_gros.essence.stock_total_ml() < volume:
+                return Response({"quantite": f"Stock d'essence insuffisant : {ligne.format_gros.essence.stock_total_ml()} ml disponibles."}, status=status.HTTP_400_BAD_REQUEST)
         elif type_ligne == 'diffuseur-parfum':
             if ligne.diffuseur.stock_quantite < quantite:
                 return Response({"quantite": f"Stock insuffisant. Seulement {ligne.diffuseur.stock_quantite} disponibles."}, status=status.HTTP_400_BAD_REQUEST)
 
         with transaction.atomic():
             ligne.quantite = quantite
+            if type_ligne == 'parfum':
+                from catalogue.models import prix_unitaire_avec_palier_gros
+                ligne.prix_unitaire_snapshot = (
+                    prix_unitaire_avec_palier_gros(ligne.parfum, quantite, ligne.parfum.prix_actuel)[0]
+                    if ligne.vente_gros else ligne.parfum.prix_actuel
+                )
+            elif type_ligne == 'produit-fini-essence':
+                from catalogue.models import prix_unitaire_avec_palier_gros
+                ligne.prix_unitaire_snapshot = (
+                    prix_unitaire_avec_palier_gros(ligne.produit_fini_essence, quantite, ligne.produit_fini_essence.prix_actuel)[0]
+                    if ligne.vente_gros else ligne.produit_fini_essence.prix_actuel
+                )
+            elif type_ligne == 'format-gros-essence':
+                from catalogue.models import prix_unitaire_avec_palier_gros
+                ligne.prix_unitaire_snapshot = prix_unitaire_avec_palier_gros(
+                    ligne.format_gros, quantite, ligne.format_gros.prix_unitaire
+                )[0]
             ligne.save()
             panier.recalculer_total()
             
@@ -528,6 +644,27 @@ class CommandeListView(APIView):
         statut_livraison = request.query_params.get('statut_livraison')
         if statut_livraison:
             commandes = commandes.filter(statut_livraison=statut_livraison)
+
+        # Filtre sur les commandes avec au moins une ligne de vente en gros.
+        filtre_gros = request.query_params.get('vente_gros', '').lower()
+        from django.db.models import Q
+        if filtre_gros in ('true', '1', 'oui', 'gros'):
+            commandes = commandes.filter(
+                Q(lignes_parfums__vente_gros=True)
+                | Q(lignes_produit_fini_essence__vente_gros=True)
+                | Q(lignes_formats_gros_essence__isnull=False)
+            ).distinct()
+        elif filtre_gros in ('false', '0', 'non', 'simple'):
+            commandes = commandes.exclude(
+                Q(lignes_parfums__vente_gros=True)
+                | Q(lignes_produit_fini_essence__vente_gros=True)
+                | Q(lignes_formats_gros_essence__isnull=False)
+            ).distinct()
+        elif filtre_gros and filtre_gros not in ('tous', 'all'):
+            return Response(
+                {'vente_gros': "Valeur invalide. Utilisez true, false ou tous."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
             
         # Filtre par nom du client (ou nom complet de livraison)
         nom = request.query_params.get('nom')
@@ -1216,6 +1353,7 @@ class AdminStatistiquesBeneficesView(APIView):
             CommandeProduitFiniEssence,
             CommandeLigneEssencePersonnalisee,
             CommandeLigneDiffuseurParfum,
+            CommandeLigneFormatGrosEssence,
             VenteBoutique,
         )
         from catalogue.models import (
@@ -1248,6 +1386,55 @@ class AdminStatistiquesBeneficesView(APIView):
 
         commandes_ids = list(Commande.objects.filter(filtre_commande).values_list('id', flat=True))
         nb_commandes = len(commandes_ids)
+
+        # Le filtre « gros » ne retient que les lignes en gros : dans un panier
+        # mixte, les ventes au détail ne sont donc pas attribuées au gros.
+        type_vente = request.query_params.get('type_vente', 'toutes').lower()
+        if type_vente not in ('toutes', 'gros', 'simple'):
+            return Response(
+                {'type_vente': "Valeur invalide. Valeurs possibles : 'toutes', 'gros', 'simple'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if type_vente == 'gros':
+            lignes_parfum = CommandeLigneParfum.objects.filter(commande__in=commandes_ids, vente_gros=True)
+            lignes_huile = CommandeProduitFiniEssence.objects.filter(commande__in=commandes_ids, vente_gros=True)
+            lignes_essence = CommandeLigneFormatGrosEssence.objects.filter(commande__in=commandes_ids)
+            agg_parfum = lignes_parfum.aggregate(nb=Count('id'), quantite=Sum('quantite'), ca=Sum('sous_total'), cout=Sum('prix_achat_total_snapshot'))
+            agg_huile = lignes_huile.aggregate(nb=Count('id'), quantite=Sum('quantite'), ca=Sum('sous_total'), cout=Sum('prix_achat_total_snapshot'))
+            agg_essence = lignes_essence.aggregate(nb=Count('id'), quantite=Sum('quantite'), ca=Sum('sous_total'), cout=Sum('prix_achat_total_snapshot'))
+
+            def chiffres_gros(agg):
+                ca = Decimal(str(agg['ca'] or 0))
+                cout = Decimal(str(agg['cout'] or 0))
+                return {
+                    'nb_lignes': agg['nb'] or 0,
+                    'quantite': agg['quantite'] or 0,
+                    'chiffre_affaires': str(ca.quantize(Decimal('0.01'))),
+                    'cout_total': str(cout.quantize(Decimal('0.01'))),
+                    'benefice': str((ca - cout).quantize(Decimal('0.01'))),
+                }
+
+            tot_ca = sum((Decimal(str(a['ca'] or 0)) for a in (agg_parfum, agg_huile, agg_essence)), Decimal('0'))
+            tot_cout = sum((Decimal(str(a['cout'] or 0)) for a in (agg_parfum, agg_huile, agg_essence)), Decimal('0'))
+            nb_commandes_gros = len(set(lignes_parfum.values_list('commande_id', flat=True)) | set(lignes_huile.values_list('commande_id', flat=True)) | set(lignes_essence.values_list('commande_id', flat=True)))
+            return Response({
+                'filtres_appliques': {
+                    'statut_commande': statut_cmd or 'tous', 'statut_paiement': statut_paiement or 'tous',
+                    'date_debut': date_debut, 'date_fin': date_fin, 'type_vente': 'gros',
+                },
+                'nb_commandes': nb_commandes_gros,
+                'totaux': {
+                    'chiffre_affaires': str(tot_ca.quantize(Decimal('0.01'))),
+                    'cout_total': str(tot_cout.quantize(Decimal('0.01'))),
+                    'benefice_net': str((tot_ca - tot_cout).quantize(Decimal('0.01'))),
+                },
+                'par_categorie': {
+                    'parfums_gros': chiffres_gros(agg_parfum),
+                    'huiles_gros': chiffres_gros(agg_huile),
+                    'essences_gros': chiffres_gros(agg_essence),
+                },
+            })
 
         # ===================================================================
         # 1. PARFUMS (Maison vs Boutiques partenaires)
@@ -1334,8 +1521,14 @@ class AdminStatistiquesBeneficesView(APIView):
         ca_ep   = Decimal(str(ep_agg['ca']   or 0))
         cout_ep = Decimal(str(ep_agg['cout'] or 0))
 
-        ca_labo_total = ca_perso + ca_pfe + ca_ep
-        cout_labo_total = cout_perso + cout_pfe + cout_ep
+        gros_essences_agg = CommandeLigneFormatGrosEssence.objects.filter(
+            commande__in=commandes_ids
+        ).aggregate(nb=Count('id'), ca=Sum('sous_total'), cout=Sum('prix_achat_total_snapshot'))
+        ca_gros_essences = Decimal(str(gros_essences_agg['ca'] or 0))
+        cout_gros_essences = Decimal(str(gros_essences_agg['cout'] or 0))
+
+        ca_labo_total = ca_perso + ca_pfe + ca_ep + ca_gros_essences
+        cout_labo_total = cout_perso + cout_pfe + cout_ep + cout_gros_essences
         benefice_labo_total = ca_labo_total - cout_labo_total
 
         # ===================================================================
@@ -1522,7 +1715,7 @@ class AdminStatistiquesBeneficesView(APIView):
                     },
                 },
                 'laboratoire': {
-                    'nb_ventes':        (perso_agg['nb'] or 0) + (pfe_agg['nb'] or 0) + (ep_agg['nb'] or 0),
+                    'nb_ventes':        (perso_agg['nb'] or 0) + (pfe_agg['nb'] or 0) + (ep_agg['nb'] or 0) + (gros_essences_agg['nb'] or 0),
                     'chiffre_affaires': str(ca_labo_total.quantize(Decimal('0.01'))),
                     'cout_total':       str(cout_labo_total.quantize(Decimal('0.01'))),
                     'benefice':         str(benefice_labo_total.quantize(Decimal('0.01'))),
@@ -1537,6 +1730,12 @@ class AdminStatistiquesBeneficesView(APIView):
                         'chiffre_affaires': str(ca_pfe.quantize(Decimal('0.01'))),
                         'cout_total':       str(cout_pfe.quantize(Decimal('0.01'))),
                         'benefice':         str((ca_pfe - cout_pfe).quantize(Decimal('0.01'))),
+                    },
+                    'formats_gros_essence': {
+                        'nb_ventes': gros_essences_agg['nb'] or 0,
+                        'chiffre_affaires': str(ca_gros_essences.quantize(Decimal('0.01'))),
+                        'cout_total': str(cout_gros_essences.quantize(Decimal('0.01'))),
+                        'benefice': str((ca_gros_essences - cout_gros_essences).quantize(Decimal('0.01'))),
                     },
                     'essences_personnalisees': {
                         'nb_ventes':        ep_agg['nb'] or 0,
@@ -1636,6 +1835,9 @@ class AjouterDiffuseurParfumView(APIView):
 
         with transaction.atomic():
             panier = get_or_create_panier(request, panier_id)
+            mode_error = verifier_mode_panier(panier, False)
+            if mode_error:
+                return mode_error
 
             ligne, created = PanierLigneDiffuseurParfum.objects.get_or_create(
                 panier=panier,

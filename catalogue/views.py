@@ -12,7 +12,9 @@ from django.db.models import Sum
 from django.db import models
 from django.utils import timezone
 from rest_framework.decorators import action
+from rest_framework.views import APIView
 from rest_framework.response import Response
+from rest_framework import serializers as drf_serializers
 from drf_spectacular.utils import (
     extend_schema,
     extend_schema_view,
@@ -25,14 +27,15 @@ from orders.models import CommandeLigneAccessoire, CommandeLigneParfum, Commande
 from .permissions import IsAdminOrReadOnly, IsAdmin, IsAdminOrServeuse, IsAdminOrServeuseOrReadOnly, IsAdminOrServeuseOrBoutiqueOrReadOnly
 from utilisateur.permissions import is_active_serveuse
 
-from .models import CategorieParfum, LotEssence, Parfum, Essence, Accessoire, Flacon, Favori, Ingredient, ProduitFiniEssence, Tag, TypeAccessoire, TypeFlacon, NotificationCatalogue, MouvementStock, EntrepriseInfo
+from .models import CategorieParfum, LotEssence, Parfum, Essence, Accessoire, Flacon, Favori, Ingredient, ProduitFiniEssence, FormatGrosEssence, PalierPrixGros, VenteGrosConfig, Tag, TypeAccessoire, TypeFlacon, NotificationCatalogue, MouvementStock, EntrepriseInfo
 from .serializers import (
     AccessoireAdminDetailSerializer, AccessoireAdminListSerializer, AccessoirePublicDetailSerializer, AccessoirePublicListSerializer, AccessoireSimilaireSerializer, CategorieParfumSerializer, EssenceLaboDetailSerializer, EssenceLaboListSerializer, LotEssenceSerializer, ParfumAdminDetailSerializer, ParfumAdminListSerializer, ParfumPublicDetailSerializer, ParfumPublicListSerializer, ParfumSerializer, EssenceSerializer, EssencePublicSerializer,
     AccessoireSerializer, FlaconSerializer, FlaconPublicSerializer, FlaconAdminSerializer, ParfumSimilaireSerializer, EssenceCreateFullSerializer, EssenceBulkImageSerializer,
-    IngredientSerializer, FavoriSerializer, ProduitFiniEssencePublicSerializer, ProduitFiniEssenceSerializer, PromotionSerializer, TagSelectSerializer, TagSerializer, TypeAccessoireSerializer, TypeFlaconSerializer, NotificationCatalogueSerializer, NotificationCatalogueUpdateSerializer, EntrepriseInfoSerializer,
+    IngredientSerializer, FavoriSerializer, ProduitFiniEssencePublicSerializer, ProduitFiniEssenceSerializer, FormatGrosEssenceSerializer, PalierPrixGrosSerializer, VenteGrosConfigSerializer, cout_revient_unitaire, verifier_prix_plancher, PromotionSerializer, TagSelectSerializer, TagSerializer, TypeAccessoireSerializer, TypeFlaconSerializer, NotificationCatalogueSerializer, NotificationCatalogueUpdateSerializer, EntrepriseInfoSerializer,
     get_image_url, UnifiedBestsellerHotsellerSerializer,
 )
 from django.db.models import Case, When
+from django.contrib.contenttypes.models import ContentType
 from .filters import (
     ParfumFilter, EssenceFilter,
     AccessoireFilter, FlaconFilter,
@@ -665,7 +668,7 @@ class LotEssenceViewSet(viewsets.ModelViewSet):
     
 class ProduitFiniEssenceViewSet(viewsets.ModelViewSet):
     serializer_class = ProduitFiniEssencePublicSerializer
-    permission_classes = [IsAdminOrServeuseOrReadOnly]
+    permission_classes = [IsAdminOrReadOnly]
     filter_backends = [DjangoFilterBackend, SearchFilter, CustomOrderingFilter]
     filterset_fields = ['essence', 'taille_ml']
     search_fields = ['essence__marque', 'essence__nom']
@@ -2085,6 +2088,124 @@ class MouvementStockViewSet(viewsets.ReadOnlyModelViewSet):
             return MouvementStock.objects.select_related('utilisateur').filter(utilisateur=user)
         return MouvementStock.objects.select_related('utilisateur').all()
 
+
+
+# ============================================================
+# VENTES EN GROS : formats d'essence, paliers de prix et simulation
+# ============================================================
+class FormatGrosEssenceViewSet(viewsets.ModelViewSet):
+    serializer_class = FormatGrosEssenceSerializer
+    permission_classes = [IsAdminOrReadOnly]
+    filter_backends = [DjangoFilterBackend, SearchFilter]
+    filterset_fields = ['essence', 'actif']
+    search_fields = ['nom', 'essence__nom', 'essence__marque']
+
+    def get_queryset(self):
+        qs = FormatGrosEssence.objects.select_related('essence')
+        if self.request.user.is_authenticated and (self.request.user.is_staff or is_active_serveuse(self.request.user)):
+            return qs
+        return qs.filter(actif=True, essence__actif=True)
+
+
+class PalierPrixGrosViewSet(viewsets.ModelViewSet):
+    serializer_class = PalierPrixGrosSerializer
+    permission_classes = [IsAdminOrReadOnly]
+    filter_backends = [DjangoFilterBackend]
+    filterset_fields = ['actif', 'quantite_min']
+
+    def get_queryset(self):
+        qs = PalierPrixGros.objects.select_related('content_type')
+        kind = self.request.query_params.get('type_produit')
+        product_id = self.request.query_params.get('produit_id')
+        model_by_kind = {'parfum': Parfum, 'huile': ProduitFiniEssence, 'format_essence': FormatGrosEssence}
+        if kind in model_by_kind and product_id:
+            ct = ContentType.objects.get_for_model(model_by_kind[kind])
+            qs = qs.filter(content_type=ct, object_id=product_id)
+        elif not (self.request.user.is_authenticated and (self.request.user.is_staff or is_active_serveuse(self.request.user))):
+            return qs.none()
+        if not (self.request.user.is_authenticated and (self.request.user.is_staff or is_active_serveuse(self.request.user))):
+            qs = qs.filter(actif=True)
+        return qs
+
+
+class VenteGrosConfigView(APIView):
+    permission_classes = [IsAdminOrReadOnly]
+
+    def get(self, request):
+        return Response(VenteGrosConfigSerializer(VenteGrosConfig.get_solo()).data)
+
+    def patch(self, request):
+        config = VenteGrosConfig.get_solo()
+        serializer = VenteGrosConfigSerializer(config, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data)
+
+
+class CalculerPrixGrosView(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        kind = request.data.get('type_produit')
+        product_id = request.data.get('produit_id')
+        try:
+            quantity = int(request.data.get('quantite'))
+            if quantity < 1:
+                raise ValueError
+        except (TypeError, ValueError):
+            return Response({'quantite': ['Indiquez une quantité entière supérieure à zéro.']}, status=status.HTTP_400_BAD_REQUEST)
+
+        models_by_kind = {'parfum': Parfum, 'huile': ProduitFiniEssence, 'format_essence': FormatGrosEssence}
+        model = models_by_kind.get(kind)
+        if model is None:
+            return Response({'type_produit': ['Valeurs : parfum, huile ou format_essence.']}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            produit = model.objects.get(pk=product_id, actif=True)
+        except (model.DoesNotExist, TypeError, ValueError):
+            return Response({'produit_id': ['Produit actif introuvable.']}, status=status.HTTP_404_NOT_FOUND)
+
+        if kind == 'parfum':
+            base_price = produit.prix_actuel
+            stock = produit.stock_quantite
+        elif kind == 'huile':
+            base_price = produit.prix_actuel
+            stock = int(produit.essence.stock_total_ml() // produit.taille_ml) if produit.taille_ml else 0
+        else:
+            base_price = produit.prix_unitaire
+            stock = int(produit.essence.stock_total_ml() // produit.volume_ml) if produit.volume_ml else 0
+        if quantity > stock:
+            return Response({'quantite': [f'Stock disponible : {stock} unité(s)/format(s).']}, status=status.HTTP_400_BAD_REQUEST)
+
+        content_type = ContentType.objects.get_for_model(model)
+        palier = PalierPrixGros.objects.filter(
+            content_type=content_type, object_id=produit.pk, actif=True, quantite_min__lte=quantity
+        ).order_by('-quantite_min').first()
+        unit_price = palier.prix_unitaire if palier else base_price
+        if palier:
+            try:
+                verifier_prix_plancher(produit, unit_price, palier.marge_minimale_pct)
+            except drf_serializers.ValidationError as exc:
+                return Response({'detail': exc.detail}, status=status.HTTP_409_CONFLICT)
+        total = (unit_price * quantity).quantize(Decimal('0.01'))
+        reference_total = (base_price * quantity).quantize(Decimal('0.01'))
+        config = VenteGrosConfig.get_solo()
+        minimum = config.minimum_parfums if kind == 'parfum' else config.minimum_huiles if kind == 'huile' else config.minimum_essences_ml
+        quantity_for_minimum = quantity if kind != 'format_essence' else quantity * produit.volume_ml
+        return Response({
+            'type_produit': kind,
+            'produit_id': produit.pk,
+            'produit': str(produit),
+            'quantite': quantity,
+            'quantite_min_palier': palier.quantite_min if palier else None,
+            'prix_unitaire': str(unit_price.quantize(Decimal('0.01'))),
+            'prix_unitaire_standard': str(base_price.quantize(Decimal('0.01'))),
+            'total': str(total),
+            'economie': str(max(Decimal('0'), reference_total - total).quantize(Decimal('0.01'))),
+            'stock_disponible': stock,
+            'minimum_commande_gros': minimum,
+            'unite_minimum': 'ml' if kind == 'format_essence' else 'unites',
+            'minimum_atteint_pour_ce_produit': quantity_for_minimum >= minimum,
+        })
 
 
 # ============================================================

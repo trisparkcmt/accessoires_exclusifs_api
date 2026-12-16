@@ -3,6 +3,8 @@ from decimal import Decimal
 from django.core.exceptions import ValidationError
 from django.core.validators import MinValueValidator, MaxValueValidator
 from django.db import transaction
+from django.contrib.contenttypes.fields import GenericForeignKey
+from django.contrib.contenttypes.models import ContentType
 from django.utils import timezone
 from django.utils.text import slugify
 import random
@@ -694,6 +696,82 @@ class ProduitFiniEssence(models.Model):
     @property
     def prix_par_ml(self):
         return self.prix_actuel / self.taille_ml if self.taille_ml else 0
+
+
+class FormatGrosEssence(models.Model):
+    """Format en vrac créé pour vendre une essence (ex. 1 L ou 5 L)."""
+    essence = models.ForeignKey(Essence, on_delete=models.CASCADE, related_name='formats_gros')
+    nom = models.CharField(max_length=100, blank=True)
+    volume_ml = models.PositiveIntegerField(validators=[MinValueValidator(1)])
+    prix_unitaire = models.DecimalField(max_digits=12, decimal_places=2, validators=[MinValueValidator(Decimal('0.01'))])
+    marge_minimale_pct = models.DecimalField(max_digits=5, decimal_places=2, default=20, validators=[MinValueValidator(0), MaxValueValidator(99)])
+    actif = models.BooleanField(default=True)
+    date_creation = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['essence__nom', 'volume_ml']
+        constraints = [models.UniqueConstraint(fields=['essence', 'volume_ml'], name='uniq_format_gros_essence_volume')]
+
+    def save(self, *args, **kwargs):
+        if not self.nom:
+            self.nom = f'{self.volume_ml} ml'
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f'{self.essence.nom_complet} - {self.nom}'
+
+
+class VenteGrosConfig(models.Model):
+    """Règles globales applicables aux paniers et commandes en gros."""
+    minimum_parfums = models.PositiveIntegerField(default=10)
+    minimum_huiles = models.PositiveIntegerField(default=36, help_text='Nombre total de flacons, toutes tailles et essences confondues (3 douzaines = 36).')
+    minimum_essences_ml = models.PositiveIntegerField(default=5000, help_text='Volume total minimal d’essences en vrac, en millilitres (5 L = 5000 ml).')
+    autoriser_panier_mixte = models.BooleanField(default=False, help_text='Autorise les produits en gros et les achats simples dans un même panier.')
+    date_modification = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Configuration des ventes en gros'
+        verbose_name_plural = 'Configuration des ventes en gros'
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def get_solo(cls):
+        config, _ = cls.objects.get_or_create(pk=1)
+        return config
+
+
+class PalierPrixGros(models.Model):
+    """Prix unitaire appliqué à partir d'une quantité pour un produit éligible."""
+    TYPES_PRODUIT = ('parfum', 'huile', 'format_essence')
+    content_type = models.ForeignKey(ContentType, on_delete=models.CASCADE)
+    object_id = models.PositiveIntegerField()
+    produit = GenericForeignKey('content_type', 'object_id')
+    quantite_min = models.PositiveIntegerField(validators=[MinValueValidator(2)])
+    prix_unitaire = models.DecimalField(max_digits=12, decimal_places=2, validators=[MinValueValidator(Decimal('0.01'))])
+    marge_minimale_pct = models.DecimalField(max_digits=5, decimal_places=2, default=20, validators=[MinValueValidator(0), MaxValueValidator(99)])
+    actif = models.BooleanField(default=True)
+    date_creation = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['content_type_id', 'object_id', 'quantite_min']
+        constraints = [models.UniqueConstraint(fields=['content_type', 'object_id', 'quantite_min'], name='uniq_palier_gros_produit_quantite')]
+
+    def __str__(self):
+        return f'{self.quantite_min}+ à {self.prix_unitaire} FCFA/unité'
+
+
+def prix_unitaire_avec_palier_gros(produit, quantite, prix_standard=None):
+    """Renvoie le meilleur prix unitaire configuré atteint par la quantité."""
+    from django.contrib.contenttypes.models import ContentType
+    prix_standard = Decimal(str(prix_standard if prix_standard is not None else produit.prix_actuel))
+    content_type = ContentType.objects.get_for_model(produit)
+    palier = PalierPrixGros.objects.filter(
+        content_type=content_type, object_id=produit.pk, actif=True, quantite_min__lte=quantite
+    ).order_by('-quantite_min').first()
+    return (palier.prix_unitaire if palier else prix_standard), palier
 
 
 # ============================================================

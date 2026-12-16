@@ -28,6 +28,7 @@ def calculer_donnees_journee_caissiere(caissiere_user, target_date=None):
         CommandeLigneDiffuseurParfum,
         CommandeLigneParfumPerso,
         CommandeLigneEssencePersonnalisee,
+        CommandeLigneFormatGrosEssence,
     )
     from catalogue.models import MouvementStock
     from utilisateur.models import Depense
@@ -76,6 +77,15 @@ def calculer_donnees_journee_caissiere(caissiere_user, target_date=None):
         sorties_map[key]['quantite'] += ligne.quantite
         sorties_map[key]['sous_total'] += ligne.sous_total
         sorties_map[key]['type'] = 'essence'
+
+    # C bis. Formats d’essence en vrac
+    for ligne in CommandeLigneFormatGrosEssence.objects.filter(commande_id__in=cmd_ids):
+        nom = ligne.nom_snapshot or 'Essence en gros'
+        key = f'essence_gros_{nom}'
+        sorties_map[key]['nom'] = nom
+        sorties_map[key]['quantite'] += ligne.quantite
+        sorties_map[key]['sous_total'] += ligne.sous_total
+        sorties_map[key]['type'] = 'essence_gros'
 
     # D. Diffuseurs
     for ligne in CommandeLigneDiffuseurParfum.objects.filter(commande_id__in=cmd_ids):

@@ -7,8 +7,35 @@ from .models import (
     CategorieParfum, Parfum, Essence, Ingredient,
     LotEssence, ProduitFiniEssence,
     TypeAccessoire, Accessoire, TypeFlacon, Flacon, NotificationCatalogue,
-    DiffuseurParfum, EntrepriseInfo
+    DiffuseurParfum, EntrepriseInfo, FormatGrosEssence, PalierPrixGros, VenteGrosConfig
 )
+
+
+@admin.register(FormatGrosEssence)
+class FormatGrosEssenceAdmin(admin.ModelAdmin):
+    list_display = ('essence', 'nom', 'volume_ml', 'prix_unitaire', 'marge_minimale_pct', 'actif')
+    list_filter = ('actif', 'essence__categorie')
+    search_fields = ('essence__nom', 'essence__marque', 'nom')
+
+
+@admin.register(PalierPrixGros)
+class PalierPrixGrosAdmin(admin.ModelAdmin):
+    list_display = ('content_type', 'object_id', 'quantite_min', 'prix_unitaire', 'marge_minimale_pct', 'actif')
+    list_filter = ('actif', 'content_type')
+
+
+@admin.register(VenteGrosConfig)
+class VenteGrosConfigAdmin(admin.ModelAdmin):
+    list_display = ('minimum_parfums', 'minimum_huiles', 'minimum_essences_ml', 'autoriser_panier_mixte', 'date_modification')
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).filter(pk=1)
+
+    def has_add_permission(self, request):
+        return not VenteGrosConfig.objects.exists()
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 # ============================================================

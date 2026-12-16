@@ -10,6 +10,7 @@ from orders.models import (
     PanierLigneProduitFiniEssence,
     PanierLigneEssencePersonnalisee,
     PanierLigneDiffuseurParfum,
+    PanierLigneFormatGrosEssence,
     Commande,
     CommandeLigneParfum,
     CommandeLigneAccessoire,
@@ -17,10 +18,11 @@ from orders.models import (
     CommandeLigneParfumPerso,
     CommandeLigneEssencePersonnalisee,
     CommandeLigneDiffuseurParfum,
+    CommandeLigneFormatGrosEssence,
     Facture,
     CodePromoAdmin
 )
-from catalogue.models import Parfum, Accessoire, ProduitFiniEssence
+from catalogue.models import Parfum, Accessoire, ProduitFiniEssence, FormatGrosEssence, VenteGrosConfig, prix_unitaire_avec_palier_gros
 from laboratoire.models import ParfumPersonnalise, EssencePersonnalisee, ParfumPersonnaliseLigne
 
 # ============================================================
@@ -35,7 +37,7 @@ class LigneParfumReadSerializer(serializers.ModelSerializer):
     
     class Meta:
         model = PanierLigneParfum
-        fields = ['id', 'parfum', 'nom', 'inspire_de', 'image', 'contenance_ml', 'quantite', 'prix_unitaire_snapshot', 'sous_total']
+        fields = ['id', 'parfum', 'nom', 'inspire_de', 'image', 'contenance_ml', 'quantite', 'vente_gros', 'prix_unitaire_snapshot', 'sous_total']
 
     def get_image(self, obj):
         request = self.context.get('request')
@@ -75,7 +77,7 @@ class LigneProduitFiniEssenceReadSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = PanierLigneProduitFiniEssence
-        fields = ['id', 'produit_fini_essence', 'nom', 'marque', 'image', 'taille_ml', 'quantite', 'prix_unitaire_snapshot', 'sous_total']
+        fields = ['id', 'produit_fini_essence', 'nom', 'marque', 'image', 'taille_ml', 'quantite', 'vente_gros', 'prix_unitaire_snapshot', 'sous_total']
 
     def get_image(self, obj):
         request = self.context.get('request')
@@ -176,15 +178,25 @@ class LigneDiffuseurReadSerializer(serializers.ModelSerializer):
         return get_image_url(self.context.get('request'), obj.diffuseur.video) if obj.diffuseur else None
 
 
+class LigneFormatGrosEssenceReadSerializer(serializers.ModelSerializer):
+    essence_nom = serializers.CharField(source='format_gros.essence.nom_complet', read_only=True)
+    format_nom = serializers.CharField(source='format_gros.nom', read_only=True)
+    volume_ml = serializers.IntegerField(source='format_gros.volume_ml', read_only=True)
+
+    class Meta:
+        model = PanierLigneFormatGrosEssence
+        fields = ['id', 'format_gros', 'essence_nom', 'format_nom', 'volume_ml', 'quantite', 'prix_unitaire_snapshot', 'sous_total']
+
+
 class PanierSerializer(serializers.ModelSerializer):
     lignes_parfums = LigneParfumReadSerializer(many=True, read_only=True)
     lignes_accessoires = LigneAccessoireReadSerializer(many=True, read_only=True)
     lignes_produit_fini_essence = LigneProduitFiniEssenceReadSerializer(many=True, read_only=True)
-    lignes_parfums_perso = LigneParfumReadSerializer(many=True, read_only=True) # Wait, is it LigneParfumReadSerializer? Typo check.
-    # Ah, lines_parfums_perso should map to LigneParfumPersoReadSerializer. Correcting below.
     lignes_parfums_perso = LigneParfumPersoReadSerializer(many=True, read_only=True)
     lignes_essence_personnalisee = LigneEssencePersonnaliseeReadSerializer(many=True, read_only=True)
     lignes_diffuseurs = LigneDiffuseurReadSerializer(many=True, read_only=True)
+    lignes_formats_gros_essence = LigneFormatGrosEssenceReadSerializer(many=True, read_only=True)
+    configuration_vente_gros = serializers.SerializerMethodField()
 
     class Meta:
         model = Panier
@@ -194,8 +206,18 @@ class PanierSerializer(serializers.ModelSerializer):
             'statut', 'lignes_parfums', 'lignes_accessoires', 
             'lignes_produit_fini_essence', 'lignes_parfums_perso', 
             'lignes_essence_personnalisee', 'date_creation', 'date_modification',
-            'lignes_diffuseurs'
+            'lignes_diffuseurs', 'lignes_formats_gros_essence',
+            'configuration_vente_gros',
         ]
+
+    def get_configuration_vente_gros(self, obj):
+        config = VenteGrosConfig.get_solo()
+        return {
+            'autoriser_panier_mixte': config.autoriser_panier_mixte,
+            'minimum_parfums': config.minimum_parfums,
+            'minimum_huiles': config.minimum_huiles,
+            'minimum_essences_ml': config.minimum_essences_ml,
+        }
 
 
 # ============================================================
@@ -206,6 +228,7 @@ class AjouterParfumSerializer(serializers.Serializer):
     parfum_id = serializers.IntegerField()
     quantite = serializers.IntegerField(min_value=1, default=1)
     panier_id = serializers.IntegerField(required=False, allow_null=True)
+    vente_gros = serializers.BooleanField(required=False, default=False)
 
     def validate(self, data):
         try:
@@ -248,6 +271,7 @@ class AjouterProduitFiniEssenceSerializer(serializers.Serializer):
     produit_fini_essence_id = serializers.IntegerField()
     quantite = serializers.IntegerField(min_value=1, default=1)
     panier_id = serializers.IntegerField(required=False, allow_null=True)
+    vente_gros = serializers.BooleanField(required=False, default=False)
 
     def validate(self, data):
         try:
@@ -263,6 +287,23 @@ class AjouterProduitFiniEssenceSerializer(serializers.Serializer):
             raise serializers.ValidationError({"quantite": f"Stock d'essence insuffisant pour {produit.essence.nom}."})
         
         data['produit_fini_essence_obj'] = produit
+        return data
+
+
+class AjouterFormatGrosEssenceSerializer(serializers.Serializer):
+    format_gros_id = serializers.IntegerField()
+    quantite = serializers.IntegerField(min_value=1, default=1)
+    panier_id = serializers.IntegerField(required=False, allow_null=True)
+
+    def validate(self, data):
+        try:
+            format_gros = FormatGrosEssence.objects.select_related('essence').get(pk=data['format_gros_id'], actif=True, essence__actif=True)
+        except FormatGrosEssence.DoesNotExist as exc:
+            raise serializers.ValidationError({'format_gros_id': 'Format d’essence en gros introuvable ou inactif.'}) from exc
+        volume_total = Decimal(str(data['quantite'])) * Decimal(str(format_gros.volume_ml))
+        if format_gros.essence.stock_total_ml() < volume_total:
+            raise serializers.ValidationError({'quantite': f"Stock insuffisant : {format_gros.essence.stock_total_ml()} ml disponibles."})
+        data['format_gros_obj'] = format_gros
         return data
 
 
@@ -467,7 +508,7 @@ class CommandeLigneParfumSerializer(serializers.ModelSerializer):
     class Meta:
         model = CommandeLigneParfum
         fields = [
-            'id', 'parfum', 'nom_snapshot', 'inspire_de', 'quantite', 'prix_unitaire_snapshot',
+            'id', 'parfum', 'nom_snapshot', 'inspire_de', 'quantite', 'vente_gros', 'prix_unitaire_snapshot',
             'remise_ligne', 'sous_total', 'boutique_id', 'boutique_nom', 'boutique_details'
         ]
 
@@ -542,7 +583,7 @@ class CommandeProduitFiniEssenceSerializer(serializers.ModelSerializer):
         model = CommandeProduitFiniEssence
         fields = [
             'id', 'produit_fini_essence', 'nom_snapshot', 'essence_nom', 'essence_marque',
-            'taille_ml', 'categorie', 'prix_actuel', 'prix_par_ml', 'quantite',
+            'taille_ml', 'categorie', 'prix_actuel', 'prix_par_ml', 'quantite', 'vente_gros',
             'prix_unitaire_snapshot', 'remise_ligne', 'sous_total', 'detail_produit'
         ]
 
@@ -591,6 +632,12 @@ class CommandeProduitFiniEssenceSerializer(serializers.ModelSerializer):
             'code_reference': essence.code_reference if essence else None,
             'actif': produit.actif,
         }
+
+
+class CommandeLigneFormatGrosEssenceSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = CommandeLigneFormatGrosEssence
+        fields = ['id', 'format_gros', 'nom_snapshot', 'volume_ml_snapshot', 'quantite', 'prix_unitaire_snapshot', 'sous_total']
 
 
 class CommandeLigneParfumPersoSerializer(serializers.ModelSerializer):
@@ -698,6 +745,7 @@ class CommandeSerializer(serializers.ModelSerializer):
     lignes_parfums_perso = CommandeLigneParfumPersoSerializer(many=True, read_only=True)
     lignes_essence_personnalisee = CommandeLigneEssencePersonnaliseeSerializer(many=True, read_only=True)
     lignes_diffuseurs = CommandeLigneDiffuseurParfumSerializer(many=True, read_only=True)
+    lignes_formats_gros_essence = CommandeLigneFormatGrosEssenceSerializer(many=True, read_only=True)
     facture = FactureSerializer(read_only=True)
     
     client_email = serializers.CharField(source='client.user.email', read_only=True)
@@ -719,7 +767,7 @@ class CommandeSerializer(serializers.ModelSerializer):
             'boutiques_fournisseurs',
             'lignes_parfums', 'lignes_accessoires', 'lignes_produit_fini_essence',
             'lignes_parfums_perso', 'lignes_essence_personnalisee',
-            'lignes_diffuseurs', 'facture'
+            'lignes_diffuseurs', 'lignes_formats_gros_essence', 'facture'
         ]
 
     def get_vendeur_nom(self, obj):
@@ -931,9 +979,40 @@ class PasserCommandeSerializer(serializers.Serializer):
             panier.lignes_parfums_perso.exists() or
             panier.lignes_essence_personnalisee.exists() or
             panier.lignes_diffuseurs.exists()
+            or panier.lignes_formats_gros_essence.exists()
         )
         if not has_items:
             raise serializers.ValidationError({"detail": "Le panier est vide."})
+
+        config = VenteGrosConfig.get_solo()
+        gross_perfumes = sum(line.quantite for line in panier.lignes_parfums.filter(vente_gros=True))
+        gross_oils = sum(line.quantite for line in panier.lignes_produit_fini_essence.filter(vente_gros=True))
+        gross_essence_ml = sum(
+            line.quantite * line.format_gros.volume_ml
+            for line in panier.lignes_formats_gros_essence.select_related('format_gros')
+        )
+        has_wholesale = bool(gross_perfumes or gross_oils or gross_essence_ml)
+        has_simple = (
+            panier.lignes_parfums.filter(vente_gros=False).exists()
+            or panier.lignes_produit_fini_essence.filter(vente_gros=False).exists()
+            or panier.lignes_accessoires.exists()
+            or panier.lignes_parfums_perso.exists()
+            or panier.lignes_essence_personnalisee.exists()
+            or panier.lignes_diffuseurs.exists()
+        )
+        if has_wholesale and has_simple and not config.autoriser_panier_mixte:
+            raise serializers.ValidationError({
+                'panier': 'Le panier mixte (achats simples et gros) est désactivé. Séparez ces achats en deux commandes.'
+            })
+        minima = {}
+        if gross_perfumes and config.minimum_parfums and gross_perfumes < config.minimum_parfums:
+            minima['parfums'] = f"Minimum de gros : {config.minimum_parfums} parfums; panier actuel : {gross_perfumes}."
+        if gross_oils and config.minimum_huiles and gross_oils < config.minimum_huiles:
+            minima['huiles'] = f"Minimum de gros : {config.minimum_huiles} flacons au total, tous formats et toutes huiles confondus; panier actuel : {gross_oils}."
+        if gross_essence_ml and config.minimum_essences_ml and gross_essence_ml < config.minimum_essences_ml:
+            minima['essences'] = f"Minimum de gros : {config.minimum_essences_ml} ml d’essences au total; panier actuel : {gross_essence_ml} ml."
+        if minima:
+            raise serializers.ValidationError({'minimums_vente_gros': minima})
         
         user = request.user
         is_auth = user and user.is_authenticated
@@ -1002,6 +1081,7 @@ class PasserCommandeSerializer(serializers.Serializer):
                     nom_snapshot=ligne.parfum.nom,
                     quantite=ligne.quantite,
                     prix_unitaire_snapshot=ligne.prix_unitaire_snapshot,
+                    vente_gros=ligne.vente_gros,
                     remise_ligne=Decimal('0'),
                     sous_total=ligne.sous_total
                 )
@@ -1026,8 +1106,20 @@ class PasserCommandeSerializer(serializers.Serializer):
                     nom_snapshot=ligne.produit_fini_essence.essence.nom,
                     quantite=ligne.quantite,
                     prix_unitaire_snapshot=ligne.prix_unitaire_snapshot,
+                    vente_gros=ligne.vente_gros,
                     remise_ligne=Decimal('0'),
                     sous_total=ligne.sous_total
+                )
+
+            for ligne in panier.lignes_formats_gros_essence.select_related('format_gros__essence'):
+                CommandeLigneFormatGrosEssence.objects.create(
+                    commande=commande,
+                    format_gros=ligne.format_gros,
+                    nom_snapshot=f"{ligne.format_gros.essence.nom_complet} - {ligne.format_gros.nom}",
+                    volume_ml_snapshot=ligne.format_gros.volume_ml,
+                    quantite=ligne.quantite,
+                    prix_unitaire_snapshot=ligne.prix_unitaire_snapshot,
+                    sous_total=ligne.sous_total,
                 )
                 
             # Copier les lignes de parfums personnalisés

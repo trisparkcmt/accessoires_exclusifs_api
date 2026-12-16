@@ -2,6 +2,7 @@ from django.db import models, transaction
 from django.core.validators import MinValueValidator
 from django.core.exceptions import ValidationError
 from decimal import Decimal
+import re
 
 
 class EssencePersonnalisee(models.Model):
@@ -155,6 +156,33 @@ class ParfumPersonnalise(models.Model):
         if is_new and self.nom == "Parfum personnalisé":
             self.nom = f"Parfum personnalisé #{self.id}"
             super().save(update_fields=['nom'])
+
+
+class CouleurParfum(models.Model):
+    """Couleurs proposées aux clients lors de la personnalisation d'un parfum."""
+    nom = models.CharField(max_length=80, blank=True)
+    code_hex = models.CharField(max_length=7, unique=True, help_text="Format attendu : #RRGGBB")
+    actif = models.BooleanField(default=True)
+    date_creation = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['nom', 'code_hex']
+        verbose_name = 'Couleur de parfum'
+        verbose_name_plural = 'Couleurs de parfum'
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+        if not re.fullmatch(r'#[0-9A-Fa-f]{6}', self.code_hex or ''):
+            raise ValidationError({'code_hex': 'Saisissez une couleur hexadécimale au format #RRGGBB.'})
+        self.code_hex = self.code_hex.upper()
+
+    def save(self, *args, **kwargs):
+        self.code_hex = (self.code_hex or '').upper()
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f'{self.nom} ({self.code_hex})' if self.nom else self.code_hex
 
 
 class ParfumPersonnaliseLigne(models.Model):

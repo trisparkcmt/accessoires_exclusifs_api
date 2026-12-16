@@ -8,7 +8,8 @@ from drf_spectacular.types import OpenApiTypes
 from django.db import transaction
 from .utils import get_similar_products, validate_short_video
 
-from .models import CategorieParfum, LotEssence, ProduitFiniEssence, Tag, TagParfum, TagEssence, TagAccessoire, Parfum, Essence, Accessoire, Flacon, TypeAccessoire, TypeFlacon, Favori, Ingredient, NotificationCatalogue, MouvementStock, DiffuseurParfum, EntrepriseInfo
+from .models import CategorieParfum, LotEssence, ProduitFiniEssence, FormatGrosEssence, PalierPrixGros, VenteGrosConfig, Tag, TagParfum, TagEssence, TagAccessoire, Parfum, Essence, Accessoire, Flacon, TypeAccessoire, TypeFlacon, Favori, Ingredient, NotificationCatalogue, MouvementStock, DiffuseurParfum, EntrepriseInfo
+from django.contrib.contenttypes.models import ContentType
 
 
 # catalogue/serializers.py (ajouter après les imports existants)
@@ -688,6 +689,164 @@ class ProduitFiniEssenceSerializer(serializers.ModelSerializer):
             return super().update(instance, validated_data)
         except DjangoValidationError as exc:
             raise serializers.ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages)
+
+
+def cout_revient_unitaire(produit):
+    """Calcule le coût connu; retourne None si les coûts d'achat ne sont pas renseignés."""
+    if isinstance(produit, Parfum):
+        return produit.prix_achat
+    if isinstance(produit, (ProduitFiniEssence, FormatGrosEssence)):
+        essence = produit.essence
+        volume = produit.taille_ml if isinstance(produit, ProduitFiniEssence) else produit.volume_ml
+        lots = essence.lots.filter(actif=True, prix_achat_par_ml__gt=0)
+        from django.db.models import Sum, F
+        from django.db.models.functions import Coalesce
+        total_volume = lots.aggregate(total=Coalesce(Sum('stock_ml'), Decimal('0')))['total']
+        if not total_volume:
+            return None
+        weighted_cost = lots.aggregate(total=Sum(F('stock_ml') * F('prix_achat_par_ml')))['total']
+        if not weighted_cost:
+            return None
+        return (Decimal(str(weighted_cost)) / Decimal(str(total_volume))) * Decimal(str(volume))
+    return None
+
+
+def verifier_prix_plancher(produit, prix, marge_minimale_pct):
+    cout = cout_revient_unitaire(produit)
+    if cout is None or cout <= 0:
+        raise serializers.ValidationError(
+            "Renseignez d'abord le prix d'achat du parfum ou le coût d'achat des lots de cette essence."
+        )
+    plancher = cout * (Decimal('1') + Decimal(str(marge_minimale_pct)) / Decimal('100'))
+    if Decimal(str(prix)) < plancher:
+        raise serializers.ValidationError({
+            'prix_unitaire': f"Prix trop bas : minimum {plancher.quantize(Decimal('0.01'))} FCFA pour préserver la marge minimale."
+        })
+    return plancher
+
+
+class FormatGrosEssenceSerializer(serializers.ModelSerializer):
+    essence_nom = serializers.CharField(source='essence.nom_complet', read_only=True)
+    stock_disponible_ml = serializers.SerializerMethodField()
+
+    class Meta:
+        model = FormatGrosEssence
+        fields = ['id', 'essence', 'essence_nom', 'nom', 'volume_ml', 'prix_unitaire', 'marge_minimale_pct', 'stock_disponible_ml', 'actif', 'date_creation']
+        read_only_fields = ['id', 'essence_nom', 'stock_disponible_ml', 'date_creation']
+
+    def get_stock_disponible_ml(self, obj):
+        return obj.essence.stock_total_ml()
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if not user or not user.is_authenticated or not (user.is_staff or getattr(getattr(getattr(user, 'client', None), 'serveuse', None), 'actif', False)):
+            data.pop('marge_minimale_pct', None)
+        return data
+
+    def validate(self, attrs):
+        essence = attrs.get('essence', getattr(self.instance, 'essence', None))
+        volume = attrs.get('volume_ml', getattr(self.instance, 'volume_ml', None))
+        prix = attrs.get('prix_unitaire', getattr(self.instance, 'prix_unitaire', None))
+        marge = attrs.get('marge_minimale_pct', getattr(self.instance, 'marge_minimale_pct', 20))
+        if essence and volume and prix:
+            # Une création de format réserve une quantité de matière, son stock doit être suffisant.
+            if essence.stock_total_ml() < volume:
+                raise serializers.ValidationError({'volume_ml': 'Le stock actuel de cette essence est inférieur à ce format.'})
+            verifier_prix_plancher(FormatGrosEssence(essence=essence, volume_ml=volume), prix, marge)
+        return attrs
+
+
+class VenteGrosConfigSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = VenteGrosConfig
+        fields = ['minimum_parfums', 'minimum_huiles', 'minimum_essences_ml', 'autoriser_panier_mixte', 'date_modification']
+        read_only_fields = ['date_modification']
+
+
+class PalierPrixGrosSerializer(serializers.ModelSerializer):
+    type_produit = serializers.ChoiceField(choices=[('parfum', 'Parfum'), ('huile', 'Huile conditionnée'), ('format_essence', 'Format d’essence en gros')], write_only=True, required=True)
+    produit_id = serializers.IntegerField(write_only=True, required=True)
+    produit_nom = serializers.SerializerMethodField()
+    type_produit_detail = serializers.SerializerMethodField()
+
+    class Meta:
+        model = PalierPrixGros
+        fields = ['id', 'type_produit', 'produit_id', 'type_produit_detail', 'produit_nom', 'quantite_min', 'prix_unitaire', 'marge_minimale_pct', 'actif', 'date_creation']
+        read_only_fields = ['id', 'type_produit_detail', 'produit_nom', 'date_creation']
+
+    def _target(self, kind, pk):
+        model = {'parfum': Parfum, 'huile': ProduitFiniEssence, 'format_essence': FormatGrosEssence}.get(kind)
+        if not model:
+            raise serializers.ValidationError({'type_produit': 'Type de produit non pris en charge.'})
+        try:
+            return model.objects.get(pk=pk)
+        except model.DoesNotExist as exc:
+            raise serializers.ValidationError({'produit_id': 'Produit introuvable.'}) from exc
+
+    def validate(self, attrs):
+        kind = attrs.get('type_produit')
+        pk = attrs.get('produit_id')
+        if kind is None and self.instance:
+            kind = {
+                'parfum': 'parfum',
+                'produitfiniesence': 'huile',
+                'formatgrosessence': 'format_essence',
+            }.get(self.instance.content_type.model)
+            pk = self.instance.object_id
+        produit = self._target(kind, pk)
+        attrs['_produit'] = produit
+        prix = attrs.get('prix_unitaire', getattr(self.instance, 'prix_unitaire', None))
+        quantite_min = attrs.get('quantite_min', getattr(self.instance, 'quantite_min', None))
+        marge = attrs.get('marge_minimale_pct', getattr(self.instance, 'marge_minimale_pct', 20))
+        if prix is not None:
+            verifier_prix_plancher(produit, prix, marge)
+        if quantite_min is not None and prix is not None:
+            tiers = PalierPrixGros.objects.filter(
+                content_type=ContentType.objects.get_for_model(produit), object_id=produit.pk, actif=True
+            )
+            if self.instance:
+                tiers = tiers.exclude(pk=self.instance.pk)
+            if tiers.filter(quantite_min__lt=quantite_min, prix_unitaire__lt=prix).exists():
+                raise serializers.ValidationError({'prix_unitaire': 'Un palier de quantité supérieure ne peut pas coûter plus cher à l’unité.'})
+            if tiers.filter(quantite_min__gt=quantite_min, prix_unitaire__gt=prix).exists():
+                raise serializers.ValidationError({'prix_unitaire': 'Le prix unitaire doit diminuer ou rester égal quand la quantité augmente.'})
+        return attrs
+
+    def create(self, validated_data):
+        produit = validated_data.pop('_produit')
+        validated_data.pop('type_produit', None)
+        validated_data.pop('produit_id', None)
+        return PalierPrixGros.objects.create(
+            content_type=ContentType.objects.get_for_model(produit), object_id=produit.pk, **validated_data
+        )
+
+    def update(self, instance, validated_data):
+        validated_data.pop('_produit', None)
+        validated_data.pop('type_produit', None)
+        validated_data.pop('produit_id', None)
+        return super().update(instance, validated_data)
+
+    def get_type_produit_detail(self, obj):
+        return {
+            'parfum': 'parfum',
+            'produitfiniesence': 'huile',
+            'formatgrosessence': 'format_essence',
+        }.get(obj.content_type.model, obj.content_type.model)
+
+    def get_produit_nom(self, obj):
+        return str(obj.produit) if obj.produit else None
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        data['type_produit'] = self.get_type_produit_detail(instance)
+        data['produit_id'] = instance.object_id
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if not user or not user.is_authenticated or not (user.is_staff or getattr(getattr(getattr(user, 'client', None), 'serveuse', None), 'actif', False)):
+            data.pop('marge_minimale_pct', None)
+        return data
 
 class _LotEssenceInputSerializer(serializers.ModelSerializer):
     class Meta:

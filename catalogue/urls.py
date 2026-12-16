@@ -1,7 +1,8 @@
 # catalogue/urls.py
+from django.urls import path
 from rest_framework.routers import DefaultRouter
 
-from .views import EssenceLaboViewSet, IngredientViewSet, LotEssenceViewSet, ParfumViewSet, EssenceViewSet, AccessoireViewSet, FlaconViewSet, FavoriViewSet, ProduitFiniEssenceViewSet, PromotionViewSet, BeneficesViewSet, TagEssenceSelectViewSet, TagParfumSelectViewSet, TagAccessoireSelectViewSet, TagViewSet, NotificationCatalogueViewSet, MouvementStockViewSet, BestsellerViewSet, HotsellerViewSet, DiffuseurParfumViewSet, EntrepriseInfoViewSet
+from .views import EssenceLaboViewSet, IngredientViewSet, LotEssenceViewSet, ParfumViewSet, EssenceViewSet, AccessoireViewSet, FlaconViewSet, FavoriViewSet, ProduitFiniEssenceViewSet, FormatGrosEssenceViewSet, PalierPrixGrosViewSet, CalculerPrixGrosView, VenteGrosConfigView, PromotionViewSet, BeneficesViewSet, TagEssenceSelectViewSet, TagParfumSelectViewSet, TagAccessoireSelectViewSet, TagViewSet, NotificationCatalogueViewSet, MouvementStockViewSet, BestsellerViewSet, HotsellerViewSet, DiffuseurParfumViewSet, EntrepriseInfoViewSet
 from .views import CategorieParfumViewSet, TypeAccessoireViewSet, TypeFlaconViewSet
 
 # ============================================================
@@ -21,6 +22,8 @@ shop_router.register(r'categories-parfum', CategorieParfumViewSet, basename='cat
 shop_router.register(r'types-accessoire', TypeAccessoireViewSet, basename='typeaccessoire')
 shop_router.register(r'types-flacon', TypeFlaconViewSet, basename='typeflacon')
 shop_router.register(r'produits-essence', ProduitFiniEssenceViewSet, basename='produitessence')
+shop_router.register(r'gros/formats-essence', FormatGrosEssenceViewSet, basename='formatgrosessence')
+shop_router.register(r'gros/paliers', PalierPrixGrosViewSet, basename='palierprixgros')
 shop_router.register(r'essences', EssenceViewSet, basename='essence-shop')
 shop_router.register(r'promotions', PromotionViewSet, basename='promotion')
 shop_router.register(r'bestsellers', BestsellerViewSet, basename='bestsellers')
@@ -44,7 +47,10 @@ lab_router.register(r'labo/essences', EssenceLaboViewSet, basename='essencelabo'
 
 
 # Exportés et utilisés dans shop_urls.py et lab_urls.py
-shop_urlpatterns = shop_router.urls
+shop_urlpatterns = [
+    path('gros/configuration/', VenteGrosConfigView.as_view(), name='configuration-vente-gros'),
+    path('gros/calculer/', CalculerPrixGrosView.as_view(), name='calculer-prix-gros'),
+] + shop_router.urls
 lab_urlpatterns  = lab_router.urls
 
 # urlpatterns vide ici — chaque router est branché dans son fichier dédié

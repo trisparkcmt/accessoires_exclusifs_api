@@ -1,0 +1,7 @@
+﻿reference_sku,nom,marque,prix_unitaire,stock_quantite,seuil_alerte_stock,description,images,materiau,couleur,dimensions,poids_grammes,type_technologie,capacite_reservoir_ml,type_alimentation,nombre_vitesses,est_connecte,surface_couverture_m2,a_jeux_de_lumiere,actif
+NUMBA-DIFF-WHITE-RECT,Diffuseur NUMBA rectangulaire blanc,NUMBA,15000,5,1,,PXL_20261110_133030342.PORTRAIT.jpg.jpeg;PXL_20261110_133305112.PORTRAIT.jpg.jpeg,,,,,,,,,false,,false,true
+NUMBA-DIFF-BLACK-RECT,Diffuseur NUMBA rectangulaire noir,NUMBA,15000,5,1,,PXL_20261110_133114471.PORTRAIT.jpg.jpeg;PXL_20261110_133214773.PORTRAIT.jpg.jpeg,,,,,,,,,false,,false,true
+NUMBA-DIFF-GOLD-CYL,Diffuseur NUMBA cylindrique doré,NUMBA,15000,5,1,,PXL_20261110_133507077.PORTRAIT.jpg.jpeg,,,,,,,,,false,,false,true
+NUMBA-DIFF-SILVER-CYL,Diffuseur NUMBA cylindrique argenté,NUMBA,15000,5,1,,PXL_20261110_133529253.PORTRAIT.jpg.jpeg,,,,,,,,,false,,false,true
+NUMBA-DIFF-WHITE-SQUARE,Diffuseur NUMBA carré blanc,NUMBA,15000,5,1,,PXL_20261204_172933556.PORTRAIT.jpg.jpeg,,,,,,,,,false,,false,true
+NUMBA-DIFF-BLACK-SQUARE,Diffuseur NUMBA carré noir,NUMBA,15000,5,1,,PXL_20261204_173000209.PORTRAIT.ORIGINAL.jpg.jpeg;PXL_20261204_173004984.PORTRAIT.ORIGINAL.jpg.jpeg,,,,,,,,,false,,false,true

@@ -1,6 +1,6 @@
 from rest_framework import serializers
 from catalogue.models import Essence, Flacon, Accessoire, Parfum, Ingredient, LotEssence, DiffuseurParfum
-from laboratoire.models import ParfumPersonnalise, ParfumPersonnaliseLigne, EssencePersonnalisee, EssencePersonnaliseeLigne
+from laboratoire.models import ParfumPersonnalise, ParfumPersonnaliseLigne, EssencePersonnalisee, EssencePersonnaliseeLigne, CouleurParfum
 from django.db import transaction
 from decimal import Decimal
 
@@ -222,6 +222,14 @@ class ParfumPersonnaliseSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['client', 'prix_essences', 'prix_flacon_snapshot', 'prix_total', 'statut', 'note_laboratoire']
 
+    def validate_couleur(self, value):
+        if value in (None, ''):
+            return value
+        code = value.strip().upper()
+        if not CouleurParfum.objects.filter(code_hex=code, actif=True).exists():
+            raise serializers.ValidationError("Choisissez une couleur active dans la liste proposée.")
+        return code
+
     def validate_volume_essences(self, flacon, lignes_data):
         if not flacon:
             raise serializers.ValidationError("Un flacon est requis.")
@@ -272,6 +280,7 @@ class ParfumPersonnaliseSerializer(serializers.ModelSerializer):
             
         return parfum
 
+
     def update(self, instance, validated_data):
         lignes_data = validated_data.pop('lignes', None)
         request = self.context.get('request')
@@ -319,3 +328,10 @@ class ParfumPersonnaliseSerializer(serializers.ModelSerializer):
             parfum.recalculer_prix()
 
         return parfum
+
+
+class CouleurParfumSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = CouleurParfum
+        fields = ['id', 'nom', 'code_hex', 'actif', 'date_creation']
+        read_only_fields = ['id', 'date_creation']

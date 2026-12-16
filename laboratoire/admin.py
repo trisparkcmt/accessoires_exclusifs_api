@@ -6,7 +6,15 @@ from .models import (
     ParfumPersonnalise, ParfumPersonnaliseLigne,
     EssencePersonnalisee, EssencePersonnaliseeLigne,
     IAConversation, IAConversationMessage, IAConversationSummary,
+    CouleurParfum,
 )
+
+
+@admin.register(CouleurParfum)
+class CouleurParfumAdmin(admin.ModelAdmin):
+    list_display = ('nom', 'code_hex', 'actif')
+    list_filter = ('actif',)
+    search_fields = ('nom', 'code_hex')
 
 
 class ParfumPersonnaliseLigneInline(admin.TabularInline):
