@@ -257,11 +257,15 @@ def ia_recommandation(request):
     saved_proposals = []
     from laboratoire.lia_local_model import (
         _detect_proposal_recall,
+        _explicitly_rejected_product_categories,
         _is_olfactory_compatibility_question,
+        _is_unrequested_proposal_correction,
         _is_proposal_feedback,
     )
     if (
         _is_proposal_feedback(prompt, history=history)
+        or _is_unrequested_proposal_correction(prompt)
+        or _explicitly_rejected_product_categories(prompt)
         or _detect_proposal_recall(prompt)
         or _is_olfactory_compatibility_question(prompt, history)
     ):

@@ -566,6 +566,15 @@ def _is_user_correction_or_dissatisfaction(text: str) -> bool:
         'tu te trompes', 'tu t es trompe', 'je t ai dit', 'je tai dit',
         'tu m as propose', 'tu ma proposer', 'pourquoi tu', 'n importe quoi',
         'pas demande', 'pas dit', 'je voulais pas', 'je ne voulais pas', 'mais je veux',
+        'je nai pas demande', 'je n ai pas demande', 'j ai pas demande',
+        'je n ai jamais demande', 'je n ai pas demande ca', 'pas ce que j ai demande',
+        'pas ca', 'c est pas ca', 'ce n est pas ca', 'pas ce que je voulais',
+        'je ne veux pas ca', 'je veux pas ca', 'je ne veux pas de ca',
+        'je veux pas de ca', 'ce n est pas ce que je voulais',
+        'i didnt ask', 'i didn t ask', 'i did not ask', 'i never asked',
+        'i didnt request', 'i didn t request', 'i did not request',
+        'not what i asked', 'not what i requested', 'thats not what i asked',
+        'i dont want that', 'i don t want that', 'i do not want that',
         'je veux pas de', 'je ne veux pas de', 'i do not want', 'i dont want',
         'rien a voir', 'mauvaise reponse', 'pas du tout', 'javais demande', 'j avais demande',
         'hors budget', 'pas un grand budget', 'trop cher', 'il ya pas', 'il y a pas',
@@ -582,26 +591,167 @@ def _is_user_correction_or_dissatisfaction(text: str) -> bool:
     return False
 
 
+def _category_mention_is_negated(text: str, cue: str) -> bool:
+    norm = normalize_text(text)
+    cue_norm = normalize_text(cue)
+    if not cue_norm:
+        return False
+    matches = list(re.finditer(rf'\b{re.escape(cue_norm)}\b', norm))
+    if not matches:
+        return False
+    prefix = norm[:matches[-1].start()].rstrip()
+    return any(prefix.endswith(ending) for ending in (
+        'ne veux pas', 'ne veux pas de', 'ne veux pas d',
+        'veux pas', 'veux pas de', 'veux pas d',
+        'ne veut pas', 'ne veut pas de', 'ne veut pas d',
+        'pas de', 'pas d', 'pas des', 'sans',
+        'n aime pas', 'ne aime pas', 'aime pas',
+        'pas demande', 'pas demande de', 'pas demande d',
+        'pas demander', 'pas demander de', 'pas demander d',
+        'pas commande', 'pas commande de', 'pas commande d',
+        'laisse tomber', 'oublie', 'arrete',
+        'did not ask for', 'didnt ask for', 'didn t ask for',
+        'never asked for', 'not ask for', 'did not request',
+        'didn t request', 'never requested', 'not what i asked for',
+        'do not want', 'dont want', 'don t want', 'not want',
+        'do not like', 'dont like', 'don t like', 'dislike', 'no',
+        'forget', 'drop', 'stop',
+    ))
+
+
+def _explicitly_rejected_product_categories(text: str) -> set[str]:
+    categories = {
+        'diffuseur': ('diffuseur', 'diffuseurs', 'diffuser', 'diffusers'),
+        'accessoire': (
+            'accessoire', 'accessoires', 'accessory', 'accessories',
+            'vaporisateur', 'coffret', 'montre', 'montres', 'watch', 'watches',
+        ),
+        'parfum': ('parfum', 'parfums', 'perfume', 'perfumes', 'fragrance', 'fragrances'),
+    }
+    return {
+        category
+        for category, cues in categories.items()
+        if any(_category_mention_is_negated(text, cue) for cue in cues)
+    }
+
+
+def _is_cancel_or_change_subject_request(text: str) -> bool:
+    norm = normalize_text(text)
+    cues = (
+        'laisse tomber', 'laissons tomber', 'laisse ca', 'oublie ca',
+        'oublions ca', 'arrete la', 'arretons la', 'stop', 'annule',
+        'never mind', 'nevermind', 'forget it', 'drop it', 'cancel it',
+        'forget accessories', 'forget the accessories', 'drop accessories',
+        'stop accessories', 'forget that',
+        'changeons de sujet', 'change de sujet', 'passons a autre chose',
+        'parlons d autre chose', 'switch topics', 'change the subject',
+    )
+    if not any(cue in norm for cue in cues) or '?' in text:
+        return False
+    # Une nouvelle demande explicite prend le dessus sur l'annulation de l'ancien fil.
+    return not _explicit_product_intent(text) and not any(
+        cue in norm for cue in ('livraison', 'paiement', 'commande', 'panier', 'adresse')
+    )
+
+
+def _is_unrequested_proposal_correction(text: str) -> bool:
+    norm = normalize_text(text)
+    return any(cue in norm for cue in (
+        'pas ca', 'c est pas ca', 'ce n est pas ca',
+        'pas demande', 'pas demander', 'je voulais pas ca',
+        'je ne voulais pas ca', 'je n ai pas demande',
+        'je ne veux pas ca', 'je veux pas ca', 'je ne veux pas de ca',
+        'je veux pas de ca',
+        'je nai pas demande', 'j ai pas demande',
+        'pas ce que j ai demande', 'pas ce que je voulais',
+        'i didnt ask', 'i didn t ask', 'i did not ask', 'i never asked',
+        'i didnt request', 'i didn t request', 'i did not request',
+        'not what i asked', 'not what i requested',
+        'i dont want that', 'i don t want that', 'i do not want that',
+    ))
+
+
+def _cancel_proposal_response(lang: str) -> dict:
+    message = (
+        "D’accord, j’arrête cette proposition. Je n’ajoute rien et j’attends ta prochaine demande."
+        if lang == 'fr'
+        else "All right, I will stop this suggestion. I will not add anything and will wait for your next request."
+    )
+    return _build_empty_response(message)
+
+
+def _rejected_proposal_direction_response(
+    rejected_categories: set[str],
+    lang: str,
+    rejected_label: str = '',
+) -> dict:
+    available = []
+    if 'parfum' not in rejected_categories:
+        available.append('un parfum')
+    if 'diffuseur' not in rejected_categories:
+        available.append('un diffuseur')
+    if 'accessoire' not in rejected_categories:
+        available.append('un accessoire')
+    if lang == 'fr':
+        choices = ', '.join(available[:-1])
+        if len(available) > 1:
+            choices += f" ou {available[-1]}"
+        elif available:
+            choices = available[0]
+        rejected = rejected_label or 'cette proposition'
+        message = (
+            f"Tu as raison, tu ne m’avais pas demandé {rejected}. Je retire cette proposition. "
+            f"Que recherches-tu plutôt : {choices or 'autre chose'} ?"
+        )
+    else:
+        choices = ', '.join(available[:-1])
+        if len(available) > 1:
+            choices += f" or {available[-1]}"
+        elif available:
+            choices = available[0]
+        rejected = rejected_label or 'that suggestion'
+        message = (
+            f"You are right; you did not ask me for {rejected}. I am withdrawing that suggestion. "
+            f"What would you like instead: {choices or 'something else'}?"
+        )
+    response = _build_empty_response(message)
+    response['_lia_pending_question'] = {
+        'type': 'rejected_proposal_waiting_direction',
+        'question': message,
+        'rejected_categories': sorted(rejected_categories),
+    }
+    return response
+
+
 def _explicit_product_intent(text: str) -> str | None:
     """Retourne la catégorie explicitement demandée dans le message courant."""
     norm = normalize_text(text)
-    if any(cue in norm for cue in ('pret a l emploi', 'tout fait', 'deja prepare', 'deja fait', 'existant', 'ready made', 'ready to wear')):
+    if (
+        any(cue in norm for cue in ('pret a l emploi', 'tout fait', 'deja prepare', 'deja fait', 'existant', 'ready made', 'ready to wear'))
+        and not _category_mention_is_negated(norm, 'parfum')
+    ):
         return 'parfum_existant'
-    if any(cue in norm for cue in (
+    if (
+        any(cue in norm for cue in (
         'sur mesure', 'personnalise', 'composer un parfum', 'compose moi',
         'creation', 'cree moi un parfum', 'custom', 'bespoke',
-    )):
+        ))
+        and not _category_mention_is_negated(norm, 'parfum')
+    ):
         return 'parfum_sur_mesure'
     category_cues = {
         'diffuseur': ('diffuseur', 'diffuseurs', 'diffuser', 'diffusers'),
-        'accessoire': ('accessoire', 'accessoires', 'accessory', 'accessories', 'vaporisateur', 'coffret'),
+        'accessoire': (
+            'accessoire', 'accessoires', 'accessory', 'accessories',
+            'vaporisateur', 'coffret', 'montre', 'montres', 'watch', 'watches',
+        ),
         'parfum': ('parfum', 'parfums', 'perfume', 'perfumes', 'fragrance', 'fragrances'),
     }
     mentions = [
         (norm.rfind(cue), category)
         for category, cues in category_cues.items()
         for cue in cues
-        if norm.rfind(cue) >= 0
+        if norm.rfind(cue) >= 0 and not _category_mention_is_negated(norm, cue)
     ]
     if not mentions:
         return None
@@ -2234,6 +2384,23 @@ def _is_proposal_feedback(
         'proposes autre chose',
         'autre proposition',
         'pas ce que je cherche',
+        'pas ca',
+        'c est pas ca',
+        'ce n est pas ca',
+        'pas demande',
+        'pas demander',
+        'je n ai pas demande',
+        'j ai pas demande',
+        'je ne veux pas ca',
+        'je veux pas ca',
+        'i dont want that',
+        'i don t want that',
+        'i do not want that',
+        'i didnt ask',
+        'i didn t ask',
+        'i did not ask',
+        'i never asked',
+        'not what i asked',
         'ca ne me dit rien',
         'ca me dit rien',
         'change de proposition',
@@ -3353,7 +3520,11 @@ def _has_current_product_signal(
         'feminin', 'mixte', 'soir', 'jour', 'maison', 'voiture',
         'boutique', 'commande', 'commandes', 'panier', 'livraison',
         'paiement', 'payer', 'site', 'adresse', 'horaire', 'horaires',
-        'telephone', 'contact',
+        'telephone', 'contact', 'produit', 'produits', 'product', 'products',
+        'propose', 'proposes', 'recommande', 'cadeau', 'cadeaux',
+        'surprise', 'acheter', 'achat', 'vente', 'vendez', 'vendre',
+        'montre', 'montres', 'watch', 'watches',
+        'situe', 'situee', 'located', 'location',
     }
     constraints = constraints or {}
     return bool(
@@ -3381,6 +3552,10 @@ def _is_off_scope_personal_message(prompt: str) -> bool:
             'je m ennuie', 'ennuie', 'i am bored', 'im bored',
             'je suis fatigue', 'fatigue', 'tired', 'je suis triste', 'triste',
             'i feel sad', 'it is hot', 'il fait chaud',
+            'manger', 'mange', 'eat', 'eating', 'cuisiner', 'cooking',
+            'football', 'soccer', 'basketball', 'musique', 'music',
+            'dormir', 'sommeil', 'sleep', 'voyager', 'travel',
+            'film', 'movie', 'devoirs', 'homework',
         ))
     )
 
@@ -3402,7 +3577,6 @@ def _out_of_context_reply(lang: str, prenom: str = '') -> str:
 def _is_clear_topic_switch(
     prompt: str,
     history: list[dict] | None = None,
-    classifier: LiaNaiveBayesIntentClassifier | None = None,
     constraints: dict | None = None,
 ) -> bool:
     """Évite de rattacher une nouvelle demande générale à une ancienne question produit."""
@@ -3427,34 +3601,31 @@ def _is_clear_topic_switch(
         if _pending_formula_choice_referenced(prompt, pending):
             return False
 
+    last_assistant_text = normalize_text((last_assistant or {}).get('content') or '')
     if (
-        '?' in (last_assistant or {}).get('content', '')
+        last_assistant
+        and '?' in (last_assistant.get('content') or '')
         and '?' not in prompt
         and len(norm.split()) <= 4
+        and not _is_off_scope_personal_message(prompt)
     ):
-        # Une réponse courte à une question du conseiller reste rattachée au fil;
-        # les changements de sujet explicites sont détectés plus haut.
+        # Les réponses brèves non marquées comme changement de sujet restent
+        # attachées à la question précédente.
+        return False
+    if (
+        last_assistant
+        and '?' in (last_assistant.get('content') or '')
+        and norm in {'non', 'no'}
+        and any(cue in last_assistant_text for cue in (
+            'parfum', 'essence', 'flacon', 'diffuseur', 'accessoire',
+            'budget', 'prix', 'combien', 'contenance', 'format',
+        ))
+    ):
         return False
 
-    if classifier is None:
-        data = get_loaded_model()
-        classifier = LiaNaiveBayesIntentClassifier.from_dict(data.get('classifier', {}))
-    predicted_intent, confidence, _ = classifier.predict(prompt)
-    current_intent = _apply_intent_guardrails(
-        prompt, predicted_intent, confidence, constraints or extraire_contraintes(prompt)
-    )
-    if current_intent in {'salutation', 'remerciement', 'discussion_generale'}:
-        return True
-
-    question_words = (
-        'qui ', 'quoi ', 'que ', 'quel ', 'quelle ', 'quels ', 'quelles ',
-        'pourquoi ', 'comment ', 'ou ', 'quand ', 'where ', 'what ', 'who ',
-        'why ', 'how ', 'when ',
-    )
-    return (
-        ('?' in prompt or norm.startswith(question_words))
-        and current_intent in {'aide_concept', 'avis_produit', 'comparaison'}
-    )
+    # Sans signal explicite vers la boutique ni réponse reconnue à une question
+    # précédente, ne laisse pas le classifieur inventer une intention d'achat.
+    return True
 
 
 def _select_custom_formula_for_compatibility(
@@ -3835,13 +4006,6 @@ def recommander_local(
 
     lang = detecter_langue(prompt_utilisateur)
     prenom = ((client_info or {}).get('prenom') or '').strip()
-    if _is_off_scope_personal_message(prompt_utilisateur):
-        return _build_empty_response(_out_of_context_reply(lang, prenom))
-    constraints = extraire_contraintes(prompt_utilisateur)
-    raw_intent, confidence, _ = clf.predict(prompt_utilisateur)
-    intent_preview = _apply_intent_guardrails(
-        prompt_utilisateur, raw_intent, confidence, constraints
-    )
     last_assistant_record = next(
         (item for item in reversed(history or []) if item.get('role') == 'assistant'),
         None,
@@ -3849,19 +4013,78 @@ def recommander_local(
     pending_question = (
         ((last_assistant_record or {}).get('metadata') or {}).get('_lia_pending_question') or {}
     )
+    pending_direction_active = pending_question.get('type') == 'rejected_proposal_waiting_direction'
+
+    if _is_cancel_or_change_subject_request(prompt_utilisateur):
+        return _cancel_proposal_response(lang)
+    if _is_off_scope_personal_message(prompt_utilisateur):
+        return _build_empty_response(_out_of_context_reply(lang, prenom))
+
+    explicit_intent_current = _explicit_product_intent(prompt_utilisateur)
+    rejected_categories = _explicitly_rejected_product_categories(prompt_utilisateur)
+    category_labels = {
+        'parfum': 'de parfums' if lang == 'fr' else 'perfumes',
+        'diffuseur': 'de diffuseurs' if lang == 'fr' else 'diffusers',
+        'accessoire': 'd’accessoires' if lang == 'fr' else 'accessories',
+    }
+    if rejected_categories and not explicit_intent_current:
+        rejected_label = ', '.join(category_labels[item] for item in sorted(rejected_categories))
+        return _rejected_proposal_direction_response(rejected_categories, lang, rejected_label)
+
+    latest_proposal = _latest_saved_feedback_proposal(history, saved_proposals)
+    if (
+        not pending_direction_active
+        and latest_proposal
+        and _is_unrequested_proposal_correction(prompt_utilisateur)
+        and not explicit_intent_current
+    ):
+        proposal_category = {
+            'custom': 'parfum',
+            'offer_custom': 'parfum',
+            'parfum_existant': 'parfum',
+            'accessoire': 'accessoire',
+            'diffuseur': 'diffuseur',
+        }.get(latest_proposal[1])
+        if proposal_category:
+            return _rejected_proposal_direction_response(
+                {proposal_category}, lang, category_labels[proposal_category]
+            )
+    constraints = extraire_contraintes(prompt_utilisateur)
+    raw_intent, confidence, _ = clf.predict(prompt_utilisateur)
+    intent_preview = _apply_intent_guardrails(
+        prompt_utilisateur, raw_intent, confidence, constraints
+    )
     pending_formula_reference = (
         pending_question.get('type') == 'olfactory_formula_choice'
         and _pending_formula_choice_referenced(prompt_utilisateur, pending_question)
     )
     topic_switch = _is_clear_topic_switch(
-        prompt_utilisateur, history, classifier=clf, constraints=constraints
+        prompt_utilisateur, history, constraints=constraints
     )
+    if pending_direction_active and not explicit_intent_current:
+        rejected = set(pending_question.get('rejected_categories') or [])
+        current_has_store_signal = _has_current_product_signal(
+            prompt_utilisateur, constraints, history
+        )
+        is_vague_rejection = (
+            _is_unrequested_proposal_correction(prompt_utilisateur)
+            or _is_proposal_feedback(prompt_utilisateur, history, saved_proposals)
+            or _is_alternative_proposal_request(prompt_utilisateur)
+        )
+        if topic_switch and '?' in prompt_utilisateur:
+            return _build_empty_response(_out_of_context_reply(lang, prenom))
+        if topic_switch or is_vague_rejection or not current_has_store_signal:
+            return _rejected_proposal_direction_response(
+                rejected, lang,
+                ', '.join(category_labels[item] for item in sorted(rejected) if item in category_labels),
+            )
     if topic_switch and intent_preview not in {'salutation', 'remerciement'}:
         return _build_empty_response(_out_of_context_reply(lang, prenom))
     pending_product_context = None
     normalized_pending_reply = normalize_text(prompt_utilisateur)
     if (
         not topic_switch
+        and not pending_direction_active
         and not pending_formula_reference
         and not _is_pure_greeting_message(prompt_utilisateur)
         and not _is_user_correction_or_dissatisfaction(prompt_utilisateur)
@@ -3872,7 +4095,7 @@ def recommander_local(
 
     # Un refus d'une proposition catalogue déclenche une nouvelle recherche
     # dans la même catégorie, en excluant ce qui vient d'être proposé.
-    feedback_proposal = (
+    feedback_proposal = None if pending_direction_active else (
         _latest_saved_feedback_proposal(history, saved_proposals)
         if _is_proposal_feedback(prompt_utilisateur, history, saved_proposals)
         else None
@@ -3965,12 +4188,23 @@ def recommander_local(
     if normalized_current in {'non', 'no'} and last_assistant_message:
         last_norm = normalize_text(last_assistant_message)
         if any(cue in last_norm for cue in ('diffuseur', 'parfum', 'accessoire', 'essence', 'souhaitez vous', 'voulez vous')):
-            message = (
-                'D’accord, je ne poursuis pas cette proposition. Que recherchez-vous plutôt : un parfum, un diffuseur ou un accessoire ?'
-                if lang == 'fr'
-                else 'Understood. I will stop that suggestion. What would you prefer: a perfume, a diffuser, or an accessory?'
+            latest = _latest_saved_feedback_proposal(history, saved_proposals)
+            category = {
+                'custom': 'parfum',
+                'offer_custom': 'parfum',
+                'parfum_existant': 'parfum',
+                'accessoire': 'accessoire',
+                'diffuseur': 'diffuseur',
+            }.get(latest[1]) if latest else None
+            rejected = {category} if category else set()
+            labels = {
+                'parfum': 'de parfums' if lang == 'fr' else 'perfumes',
+                'diffuseur': 'de diffuseurs' if lang == 'fr' else 'diffusers',
+                'accessoire': 'd’accessoires' if lang == 'fr' else 'accessories',
+            }
+            return _rejected_proposal_direction_response(
+                rejected, lang, labels.get(category, '')
             )
-            return _build_empty_response(message)
 
     if _is_social_wellbeing_answer(prompt_utilisateur, history):
         message = (
@@ -4036,7 +4270,7 @@ def recommander_local(
     if recalled_response is not None:
         return recalled_response
 
-    if topic_switch:
+    if topic_switch or pending_direction_active:
         effective_prompt = prompt_utilisateur
     else:
         effective_prompt, intent, constraints = _enrich_query_from_context(
