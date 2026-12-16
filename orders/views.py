@@ -47,6 +47,7 @@ from orders.serializers import (
 from utilisateur.permissions import CommandePermission, is_active_serveuse
 from rest_framework import viewsets
 from rest_framework.permissions import AllowAny, IsAuthenticated, BasePermission
+from backend.search import filter_accent_search
 
 
 def generate_cmd_code(length=4):
@@ -679,13 +680,9 @@ class CommandeListView(APIView):
         # Recherche générale (numéro de commande, e-mail, téléphone)
         search = request.query_params.get('search')
         if search:
-            from django.db.models import Q
-            commandes = commandes.filter(
-                Q(numero_commande__icontains=search) |
-                Q(client__user__email__icontains=search) |
-                Q(client__user__telephone__icontains=search) |
-                Q(livraison_telephone__icontains=search)
-            )
+            commandes = filter_accent_search(commandes, search, (
+                'numero_commande', 'client__user__email', 'client__user__telephone', 'livraison_telephone',
+            ))
             
         # Pagination
         paginator = CommandePagination()
@@ -748,14 +745,9 @@ class MesCommandesView(APIView):
 
         search = request.query_params.get('search')
         if search:
-            from django.db.models import Q
-            commandes = commandes.filter(
-                Q(numero_commande__icontains=search) |
-                Q(livraison_telephone__icontains=search) |
-                Q(livraison_ville__icontains=search) |
-                Q(livraison_quartier__icontains=search) |
-                Q(code_promo_utilise__icontains=search)
-            )
+            commandes = filter_accent_search(commandes, search, (
+                'numero_commande', 'livraison_telephone', 'livraison_ville', 'livraison_quartier', 'code_promo_utilise',
+            ))
 
         date_debut = request.query_params.get('date_debut')
         if date_debut:
@@ -1161,12 +1153,9 @@ class AdminFactureListView(APIView):
         # Filtres possibles par recherche de numéro de facture ou de commande
         search = request.query_params.get('search')
         if search:
-            from django.db.models import Q
-            factures = factures.filter(
-                Q(numero_facture__icontains=search) |
-                Q(commande__numero_commande__icontains=search) |
-                Q(commande__client__user__email__icontains=search)
-            )
+            factures = filter_accent_search(factures, search, (
+                'numero_facture', 'commande__numero_commande', 'commande__client__user__email',
+            ))
             
         paginator = CommandePagination() # réutilisation du paginateur de commande
         page = paginator.paginate_queryset(factures, request, view=self)

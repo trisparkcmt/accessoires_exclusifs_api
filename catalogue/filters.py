@@ -1,15 +1,18 @@
 # catalogue/filters.py
 import django_filters
 from django.db import models
-from rest_framework.filters import SearchFilter, OrderingFilter
+from rest_framework.filters import OrderingFilter
 from django.db.models import Q, Case, When, Value, IntegerField
+from django.db.models import F
+from django.db.models.functions import Lower
+from backend.search import AccentInsensitiveSearchFilter, Unaccent, normalize_search_text
 from .models import Parfum, Essence, Accessoire, Flacon, DiffuseurParfum
 
 
 # ============================================================
 # RECHERCHE & TRI PERSONNALISÉS (Recherche ordonnée / priorisée)
 # ============================================================
-class OrderedSearchFilter(SearchFilter):
+class OrderedSearchFilter(AccentInsensitiveSearchFilter):
     """
     Filtre de recherche textuelle avec ordre de priorité strict :
     1. Nom commence par le terme recherché
@@ -20,18 +23,26 @@ class OrderedSearchFilter(SearchFilter):
     """
     def filter_queryset(self, request, queryset, view):
         params = getattr(request, 'query_params', getattr(request, 'GET', {}))
-        search_query = params.get(self.search_param, '').strip()
+        search_query = normalize_search_text(params.get(self.search_param, ''))
         if not search_query:
             return queryset
 
         model = queryset.model
+        search_terms = search_query.split()
 
-        # 1. Nom commence par
-        q_nom_start = Q(nom__istartswith=search_query)
-        # 2. Nom contient (hors startswith)
-        q_nom_contains = Q(nom__icontains=search_query) & ~q_nom_start
-        # 3. Marque
-        q_marque = Q(marque__icontains=search_query) if hasattr(model, 'marque') else Q()
+        aliases = {'_search_nom': Unaccent(Lower(F('nom')))}
+        queryset = queryset.alias(**aliases)
+        q_nom_contains = Q()
+        for term in search_terms:
+            q_nom_contains &= Q(_search_nom__contains=term)
+        q_nom_start = Q(_search_nom__startswith=search_terms[0]) & q_nom_contains
+        q_nom_contains &= ~q_nom_start
+        q_marque = Q()
+        if hasattr(model, 'marque'):
+            queryset = queryset.alias(_search_marque=Unaccent(Lower(F('marque'))))
+            q_marque = Q()
+            for term in search_terms:
+                q_marque &= Q(_search_marque__contains=term)
 
         # 4. Catégorie / Type
         q_categorie = Q()
@@ -39,18 +50,30 @@ class OrderedSearchFilter(SearchFilter):
             try:
                 field = model._meta.get_field('categorie')
                 if field.is_relation:
-                    q_categorie = Q(categorie__nom__icontains=search_query)
+                    queryset = queryset.alias(_search_categorie=Unaccent(Lower(F('categorie__nom'))))
                 else:
-                    q_categorie = Q(categorie__icontains=search_query)
+                    queryset = queryset.alias(_search_categorie=Unaccent(Lower(F('categorie'))))
+                q_categorie = Q()
+                for term in search_terms:
+                    q_categorie &= Q(_search_categorie__contains=term)
             except Exception:
                 q_categorie = Q()
         elif hasattr(model, 'type_accessoire'):
-            q_categorie = Q(type_accessoire__nom__icontains=search_query)
+            queryset = queryset.alias(_search_categorie=Unaccent(Lower(F('type_accessoire__nom'))))
+            q_categorie = Q()
+            for term in search_terms:
+                q_categorie &= Q(_search_categorie__contains=term)
 
         # 5. Tags (nom ou valeur associée)
         q_tags = Q()
         if hasattr(model, 'tags'):
-            q_tags = Q(tags__nom__icontains=search_query) | Q(tags_associes__valeur__icontains=search_query)
+            queryset = queryset.alias(
+                _search_tag=Unaccent(Lower(F('tags__nom'))),
+                _search_tag_value=Unaccent(Lower(F('tags_associes__valeur'))),
+            )
+            q_tags = Q()
+            for term in search_terms:
+                q_tags &= Q(_search_tag__contains=term) | Q(_search_tag_value__contains=term)
 
         combined_filter = q_nom_start | q_nom_contains | q_marque | q_categorie | q_tags
 

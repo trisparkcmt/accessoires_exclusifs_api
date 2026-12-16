@@ -9,7 +9,8 @@ from rest_framework.permissions import IsAuthenticated, AllowAny
 from utilisateur.throttles import IARecommandationThrottle
 from rest_framework.response import Response
 from django_filters.rest_framework import DjangoFilterBackend
-from rest_framework.filters import SearchFilter, OrderingFilter
+from backend.search import AccentInsensitiveSearchFilter as SearchFilter
+from rest_framework.filters import OrderingFilter
 
 from .models import ParfumPersonnalise, EssencePersonnalisee, IAConversation, IAConversationMessage, IAConversationSummary, CouleurParfum
 from .serializers import (

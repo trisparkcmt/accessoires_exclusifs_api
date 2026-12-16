@@ -6,7 +6,8 @@ from rest_framework import viewsets
 from rest_framework.permissions import AllowAny
 from rest_framework import status
 from django_filters.rest_framework import DjangoFilterBackend
-from rest_framework.filters import SearchFilter, OrderingFilter
+from backend.search import AccentInsensitiveSearchFilter as SearchFilter
+from rest_framework.filters import OrderingFilter
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from django.db.models import Sum
 from django.db import models

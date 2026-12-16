@@ -18,6 +18,7 @@ from .permissions import (
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.pagination import PageNumberPagination
+from backend.search import AccentInsensitiveSearchFilter, filter_accent_search
 from django.shortcuts import get_object_or_404, render
 from django.core.mail import send_mail, EmailMultiAlternatives
 from django.template.loader import render_to_string
@@ -1422,9 +1423,7 @@ def get_boutique_produits_paginated(boutique, request):
     if type_produit in ('all', 'parfum'):
         qs_parfums = Parfum.objects.filter(boutique=boutique).select_related('categorie', 'boutique').prefetch_related('tags')
         if search:
-            qs_parfums = qs_parfums.filter(
-                Q(nom__icontains=search) | Q(marque__icontains=search) | Q(reference_sku__icontains=search) | Q(description_courte__icontains=search)
-            )
+            qs_parfums = filter_accent_search(qs_parfums, search, ('nom', 'marque', 'reference_sku', 'description_courte'))
         if actif in ('true', '1', 'yes'):
             qs_parfums = qs_parfums.filter(actif=True)
         elif actif in ('false', '0', 'no'):
@@ -1444,9 +1443,7 @@ def get_boutique_produits_paginated(boutique, request):
     if type_produit in ('all', 'accessoire'):
         qs_accessoires = Accessoire.objects.filter(boutique=boutique).select_related('type_accessoire', 'boutique').prefetch_related('tags')
         if search:
-            qs_accessoires = qs_accessoires.filter(
-                Q(nom__icontains=search) | Q(marque__icontains=search) | Q(reference_sku__icontains=search) | Q(description_courte__icontains=search)
-            )
+            qs_accessoires = filter_accent_search(qs_accessoires, search, ('nom', 'marque', 'reference_sku', 'description_courte'))
         if actif in ('true', '1', 'yes'):
             qs_accessoires = qs_accessoires.filter(actif=True)
         elif actif in ('false', '0', 'no'):
@@ -3414,7 +3411,7 @@ class DepenseViewSet(viewsets.ModelViewSet):
     """
     serializer_class = DepenseSerializer
     permission_classes = [DepensePermission]
-    filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
+    filter_backends = [DjangoFilterBackend, AccentInsensitiveSearchFilter, filters.OrderingFilter]
     filterset_fields = ['date_depense']
     search_fields = ['titre', 'description']
     ordering_fields = ['date_depense', 'montant', 'date_creation']

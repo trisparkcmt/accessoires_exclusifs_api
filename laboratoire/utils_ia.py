@@ -5,7 +5,7 @@ import re
 
 import requests
 from django.conf import settings
-from django.db import models
+from backend.search import filter_accent_search, normalize_search_text
 from google import genai
 from google.genai import types
 
@@ -183,25 +183,18 @@ def tool_rechercher_parfums(notes=None, budget_max=None, contenance_ml=None, **k
     queryset = base_qs
     has_filter = False
 
-    GENERIC_WORDS = {'personalized', 'personnalise', 'personnalisé', 'perfume', 'parfum', 'custom', 'sur-mesure', 'sur mesure', 'good', 'morning', '50ml', '100ml', 'want', 'like', 'need'}
+    GENERIC_WORDS = {'personalized', 'personnalise', 'perfume', 'parfum', 'custom', 'sur-mesure', 'sur', 'mesure', 'good', 'morning', '50ml', '100ml', 'want', 'like', 'need'}
     cleaned_notes = notes
     if notes and isinstance(notes, str):
-        words = [w for w in notes.lower().split() if w not in GENERIC_WORDS and len(w) > 2]
+        words = [w for w in normalize_search_text(notes).split() if w not in GENERIC_WORDS and len(w) > 2]
         cleaned_notes = " ".join(words) if words else None
 
     if cleaned_notes:
         has_filter = True
-        query = (
-            models.Q(nom__icontains=cleaned_notes) |
-            models.Q(notes_tete__icontains=cleaned_notes) |
-            models.Q(notes_coeur__icontains=cleaned_notes) |
-            models.Q(notes_fond__icontains=cleaned_notes) |
-            models.Q(description_courte__icontains=cleaned_notes) |
-            models.Q(description_longue__icontains=cleaned_notes) |
-            models.Q(description_ia__icontains=cleaned_notes) |
-            models.Q(tags__nom__icontains=cleaned_notes)
-        )
-        queryset = queryset.filter(query)
+        queryset = filter_accent_search(queryset, cleaned_notes, (
+            'nom', 'notes_tete', 'notes_coeur', 'notes_fond',
+            'description_courte', 'description_longue', 'description_ia', 'tags__nom',
+        ))
     if budget_max is not None:
         has_filter = True
         try:
@@ -274,25 +267,19 @@ def tool_rechercher_essences_et_ingredients(recherche=None, categorie=None, **kw
     GENERIC_WORDS = {'personalized', 'personnalise', 'personnalisé', 'perfume', 'parfum', 'custom', 'sur-mesure', 'sur mesure', 'good', 'morning', '50ml', '100ml', 'bottle', 'flacon', 'want', 'like', 'need', 'please'}
     cleaned_recherche = recherche
     if recherche and isinstance(recherche, str):
-        words = [w for w in recherche.lower().split() if w not in GENERIC_WORDS and len(w) > 2]
+        words = [w for w in normalize_search_text(recherche).split() if w not in GENERIC_WORDS and len(w) > 2]
         cleaned_recherche = " ".join(words) if words else None
 
     if cleaned_recherche:
         has_filter = True
-        e_query = (
-            models.Q(nom__icontains=cleaned_recherche) |
-            models.Q(notes_tete__icontains=cleaned_recherche) |
-            models.Q(notes_coeur__icontains=cleaned_recherche) |
-            models.Q(notes_fond__icontains=cleaned_recherche) |
-            models.Q(description__icontains=cleaned_recherche)|
-            models.Q(description_ia__icontains=cleaned_recherche)
-        )
-        essences_qs = essences_qs.filter(e_query)
-        ingredients_qs = ingredients_qs.filter(models.Q(nom__icontains=cleaned_recherche) | models.Q(description__icontains=cleaned_recherche))
+        essences_qs = filter_accent_search(essences_qs, cleaned_recherche, (
+            'nom', 'notes_tete', 'notes_coeur', 'notes_fond', 'description', 'description_ia',
+        ))
+        ingredients_qs = filter_accent_search(ingredients_qs, cleaned_recherche, ('nom', 'description'))
 
     if categorie:
         has_filter = True
-        essences_qs = essences_qs.filter(categorie__icontains=categorie)
+        essences_qs = filter_accent_search(essences_qs, categorie, ('categorie',))
 
     if not essences_qs.exists():
         print(f"[TOOL FALLBACK] tool_rechercher_essences_et_ingredients: Aucune essence avec icontains strict. Recherche olfactive intelligente...", flush=True)
@@ -390,8 +377,8 @@ def tool_rechercher_accessoires_et_diffuseurs(recherche=None, budget_max=None, *
     diff_qs = base_diff
 
     if recherche:
-        acc_qs = acc_qs.filter(models.Q(nom__icontains=recherche) | models.Q(description_courte__icontains=recherche))
-        diff_qs = diff_qs.filter(models.Q(nom__icontains=recherche) | models.Q(description__icontains=recherche))
+        acc_qs = filter_accent_search(acc_qs, recherche, ('nom', 'description_courte'))
+        diff_qs = filter_accent_search(diff_qs, recherche, ('nom', 'description'))
         if not acc_qs.exists():
             acc_qs = base_acc.order_by('?')
         if not diff_qs.exists():
@@ -1517,6 +1504,9 @@ def demander_recommandation_ia(
     from laboratoire.lia_local_model import (
         _detect_proposal_recall,
         _explicit_product_intent,
+        _is_composition_blend_request,
+        _is_social_wellbeing_answer,
+        _is_social_wellbeing_question,
         _is_proposal_feedback,
         _is_user_correction_or_dissatisfaction,
     )
@@ -1562,6 +1552,8 @@ def demander_recommandation_ia(
 Analyse la demande du client et utilise les OUTILS (Function Calling) mis à ta disposition si tu as besoin de chercher des produits, des parfums, des essences, des flacons ou des accessoires dans notre base de données.
 
 PRIORITÉ AU MESSAGE ACTUEL : si le client corrige une réponse ou nomme une nouvelle catégorie, cette demande remplace immédiatement l'ancien sujet. N'utilise pas une ancienne proposition mémorisée pour répondre à une correction. Si le client dit seulement « non » après une proposition, arrête cette proposition et demande ce qu'il souhaite plutôt.
+
+RÉPONSES BASÉES SUR LE CATALOGUE : pour toute question sur l'existence, le prix, le stock, les formats ou la composition d'un produit, consulte les outils du catalogue ou les détails de la proposition enregistrée avant de répondre. N'affirme jamais qu'un produit est introuvable si une recherche n'a pas été faite. Explique les résultats trouvés avec les informations retournées par la base, et demande uniquement le détail manquant.
 
 CONSIGNES STRICTES DE SELECTION ET LIMITATION DES PRODUITS (TRES IMPORTANT) :
 
@@ -1640,7 +1632,36 @@ Tu DOIS obligatoirement renvoyer ta réponse finale sous la forme d'un objet JSO
 
     # Les corrections doivent être traitées par le routeur déterministe local :
     # un modèle distant ne doit pas répéter une ancienne catégorie du contexte.
-    primary_provider = 'local' if force_local_proposal_recall or explicit_intent or is_correction or contextual_bare_rejection else provider
+    social_exchange = _is_social_wellbeing_question(prompt_utilisateur) or _is_social_wellbeing_answer(prompt_utilisateur, history)
+    composition_blend_request = _is_composition_blend_request(prompt_utilisateur)
+    catalog_lookup_cues = (
+        'prix', 'combien', 'cout', 'coût', 'stock', 'disponible', 'disponibilite',
+        'disponibilité', 'existe', 'composition', 'contient', 'format', 'contenance',
+        'chercher', 'cherche', 'recherche', 'trouver', 'trouve', 'propose', 'recommande',
+        'recommandation', 'compare', 'comparaison', 'autre chose', 'alternative',
+        'catalogue', 'reference', 'référence', 'montre', 'avez-vous', 'as-tu',
+        'do you have', 'how much', 'in stock', 'available', 'recommend', 'find',
+    )
+    catalog_entities = (
+        'parfum', 'parfums', 'essence', 'essences', 'flacon', 'flacons',
+        'diffuseur', 'diffuseurs', 'accessoire', 'accessoires', 'huile', 'huiles',
+    )
+    normalized_catalog_prompt = prompt_utilisateur.lower()
+    needs_catalog_lookup = (
+        any(entity in normalized_catalog_prompt for entity in catalog_entities)
+        and any(cue in normalized_catalog_prompt for cue in catalog_lookup_cues)
+    )
+    last_assistant_text = next(
+        (str(message.get('content') or '').lower() for message in reversed(history or [])
+         if message.get('role') == 'assistant'),
+        '',
+    )
+    is_budget_followup = (
+        any(cue in last_assistant_text for cue in ('budget maximal', 'budget maximum', 'maximum budget'))
+        and any(cue in normalized_catalog_prompt for cue in ('budget', 'illimite', 'illimité', 'grand', 'gros', 'fcfa', 'xaf', 'franc'))
+    )
+    needs_catalog_lookup = needs_catalog_lookup or is_budget_followup
+    primary_provider = 'local' if force_local_proposal_recall or explicit_intent or is_correction or contextual_bare_rejection or social_exchange or composition_blend_request or needs_catalog_lookup else provider
     if primary_provider == 'hf':
         primary_provider = 'huggingface'
 

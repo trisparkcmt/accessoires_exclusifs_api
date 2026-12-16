@@ -9,3 +9,4 @@ class CatalogueConfig(AppConfig):
 
     def ready(self):
         import catalogue.signals  # ← charge les signals au démarrage
+        import backend.search  # enregistre aussi la fonction unaccent pour SQLite
