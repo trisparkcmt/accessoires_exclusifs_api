@@ -1634,6 +1634,13 @@ Tu DOIS obligatoirement renvoyer ta réponse finale sous la forme d'un objet JSO
     # un modèle distant ne doit pas répéter une ancienne catégorie du contexte.
     social_exchange = _is_social_wellbeing_question(prompt_utilisateur) or _is_social_wellbeing_answer(prompt_utilisateur, history)
     composition_blend_request = _is_composition_blend_request(prompt_utilisateur)
+    pending_question_reply = (
+        '?' in last_assistant
+        and not social_exchange
+        and normalize_search_text(prompt_utilisateur) not in {
+            'merci', 'merci beaucoup', 'thanks', 'thank you', 'thank you very much',
+        }
+    )
     catalog_lookup_cues = (
         'prix', 'combien', 'cout', 'coût', 'stock', 'disponible', 'disponibilite',
         'disponibilité', 'existe', 'composition', 'contient', 'format', 'contenance',
@@ -1641,12 +1648,14 @@ Tu DOIS obligatoirement renvoyer ta réponse finale sous la forme d'un objet JSO
         'recommandation', 'compare', 'comparaison', 'autre chose', 'alternative',
         'catalogue', 'reference', 'référence', 'montre', 'avez-vous', 'as-tu',
         'do you have', 'how much', 'in stock', 'available', 'recommend', 'find',
+        'concurrence', 'odeur', 'odeurs', 'compatible', 'compatibilite', 'harmonie',
+        'accord', 'melanger', 'clash',
     )
     catalog_entities = (
         'parfum', 'parfums', 'essence', 'essences', 'flacon', 'flacons',
         'diffuseur', 'diffuseurs', 'accessoire', 'accessoires', 'huile', 'huiles',
     )
-    normalized_catalog_prompt = prompt_utilisateur.lower()
+    normalized_catalog_prompt = normalize_search_text(prompt_utilisateur)
     needs_catalog_lookup = (
         any(entity in normalized_catalog_prompt for entity in catalog_entities)
         and any(cue in normalized_catalog_prompt for cue in catalog_lookup_cues)
@@ -1661,7 +1670,7 @@ Tu DOIS obligatoirement renvoyer ta réponse finale sous la forme d'un objet JSO
         and any(cue in normalized_catalog_prompt for cue in ('budget', 'illimite', 'illimité', 'grand', 'gros', 'fcfa', 'xaf', 'franc'))
     )
     needs_catalog_lookup = needs_catalog_lookup or is_budget_followup
-    primary_provider = 'local' if force_local_proposal_recall or explicit_intent or is_correction or contextual_bare_rejection or social_exchange or composition_blend_request or needs_catalog_lookup else provider
+    primary_provider = 'local' if force_local_proposal_recall or explicit_intent or is_correction or contextual_bare_rejection or social_exchange or composition_blend_request or needs_catalog_lookup or pending_question_reply else provider
     if primary_provider == 'hf':
         primary_provider = 'huggingface'
 

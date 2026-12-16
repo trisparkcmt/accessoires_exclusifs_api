@@ -228,8 +228,16 @@ def ia_recommandation(request):
     )
     history = list(reversed(list(history_qs)))
     saved_proposals = []
-    from laboratoire.lia_local_model import _detect_proposal_recall, _is_proposal_feedback
-    if _is_proposal_feedback(prompt, history=history) or _detect_proposal_recall(prompt):
+    from laboratoire.lia_local_model import (
+        _detect_proposal_recall,
+        _is_olfactory_compatibility_question,
+        _is_proposal_feedback,
+    )
+    if (
+        _is_proposal_feedback(prompt, history=history)
+        or _detect_proposal_recall(prompt)
+        or _is_olfactory_compatibility_question(prompt)
+    ):
         for message in conversation.messages.filter(role='assistant').order_by('created_at', 'id'):
             metadata = message.metadata if isinstance(message.metadata, dict) else {}
             saved_proposal = metadata.get('_lia_saved_proposal')

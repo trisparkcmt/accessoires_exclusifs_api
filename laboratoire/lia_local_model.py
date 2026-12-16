@@ -573,7 +573,10 @@ def _explicit_product_intent(text: str) -> str | None:
     norm = normalize_text(text)
     if any(cue in norm for cue in ('pret a l emploi', 'tout fait', 'deja prepare', 'deja fait', 'existant', 'ready made', 'ready to wear')):
         return 'parfum_existant'
-    if any(cue in norm for cue in ('sur mesure', 'personnalise', 'composition', 'composer', 'creation', 'custom', 'bespoke')):
+    if any(cue in norm for cue in (
+        'sur mesure', 'personnalise', 'composer un parfum', 'compose moi',
+        'creation', 'cree moi un parfum', 'custom', 'bespoke',
+    )):
         return 'parfum_sur_mesure'
     category_cues = {
         'diffuseur': ('diffuseur', 'diffuseurs', 'diffuser', 'diffusers'),
@@ -1829,6 +1832,10 @@ def _clean_review_target(prompt: str) -> str:
         'parle', 'parler', 'moi', 'decris', 'decrire', 'vaut', 'coup', 'bien', 'tient', 'il', 'elle',
         'recommandes', 'recommander', 'adapte', 'essence', 'essences', 'parfum', 'parfums',
         'diffuseur', 'diffuseurs', 'accessoire', 'accessoires', 'perfume', 'perfumes', 'fragrance',
+        'prix', 'cout', 'combien', 'stock', 'disponible', 'disponibles', 'disponibilite',
+        'format', 'contenance', 'reference', 'ref', 'est', 'sont', 'avez', 'as',
+        'cherche', 'chercher', 'veux', 'veut', 'cherche', 'have', 'looking', 'want',
+        'composition', 'compose', 'contient',
         'what', 'do', 'you', 'think', 'of', 'about', 'your', 'opinion', 'review', 'on', 'tell', 'me',
         'is', 'it', 'good', 'does', 'last', 'long', 'how', 'would', 'recommend', 'this', 'the',
     }
@@ -1849,6 +1856,7 @@ def _donner_avis_produit(prompt: str, lexicon: dict, lang: str, prenom: str = ''
 
     norm = normalize_text(prompt)
     words = set(norm.split())
+    asks_stock = bool(words & {'stock', 'disponible', 'disponibles', 'disponibilite', 'dispo', 'availability', 'available'})
     mentions_essence = bool(words & {'essence', 'essences'})
     mentions_parfum = bool(words & {'parfum', 'parfums', 'perfume', 'perfumes', 'fragrance'})
     mentions_diff = bool(words & {'diffuseur', 'diffuseurs', 'diffuser'})
@@ -1886,9 +1894,9 @@ def _donner_avis_produit(prompt: str, lexicon: dict, lang: str, prenom: str = ''
 
     if not best_item:
         msg = (
-            f"{prenom + ', je' if prenom else 'Je'} n'ai pas retrouvé ce produit exact en stock dans le catalogue. Pouvez-vous vérifier son nom ?"
+            f"{prenom + ', je' if prenom else 'Je'} ne retrouve pas cette référence parmi les produits actifs disponibles en stock. Pouvez-vous vérifier son nom ou son orthographe ?"
             if lang == 'fr'
-            else f"{prenom + ', I' if prenom else 'I'} could not find that exact product in stock in our catalog. Could you double-check its name?"
+            else f"{prenom + ', I' if prenom else 'I'} could not find this reference among active products currently in stock. Could you double-check its name or spelling?"
         )
         return _build_empty_response(msg)
 
@@ -1906,6 +1914,9 @@ def _donner_avis_produit(prompt: str, lexicon: dict, lang: str, prenom: str = ''
         )
         if lang == 'fr':
             msg = (
+                f"{prefix}oui, l'essence {obj.nom} est disponible en stock au prix de {prix} FCFA/ml. Elle présente des notes de {notes}."
+                if asks_stock
+                else
                 f"{prefix}mon avis sur l'essence {obj.nom} ({obj.get_categorie_display()}, {prix} FCFA/ml) : "
                 f"c'est une fragrance {obj.genre_cible} d'intensité {intensite} aux notes de {notes}, {tenue_note}. "
                 f"Souhaitez-vous que je vous compose un flacon avec cette essence ?"
@@ -1929,6 +1940,9 @@ def _donner_avis_produit(prompt: str, lexicon: dict, lang: str, prenom: str = ''
         inspire_txt = f" (inspiré de {obj.inspire_de})" if obj.inspire_de else ""
         if lang == 'fr':
             msg = (
+                f"{prefix}oui, le parfum {obj.nom} est disponible en stock : {obj.contenance_ml} ml à {prix} FCFA. Ses notes principales sont {notes}."
+                if asks_stock
+                else
                 f"{prefix}le parfum {obj.nom}{inspire_txt} ({obj.contenance_ml} ml, {prix} FCFA) est une très belle option {obj.genre_cible} "
                 f"d'intensité {intensite}, appréciée pour ses notes de {notes}."
             )
@@ -1947,7 +1961,10 @@ def _donner_avis_produit(prompt: str, lexicon: dict, lang: str, prenom: str = ''
     desc = (getattr(obj, 'description_courte', '') or getattr(obj, 'description', '') or '').strip()
     desc_txt = f" : {desc[:110]}" if desc else ""
     if lang == 'fr':
-        msg = f"{prefix}{obj.nom} ({prix} FCFA) est un article fiable et très apprécié de notre boutique{desc_txt}."
+        if asks_stock:
+            msg = f"{prefix}oui, {obj.nom} est disponible en stock actuellement à {prix} FCFA."
+        else:
+            msg = f"{prefix}{obj.nom} ({prix} FCFA) est un article fiable et très apprécié de notre boutique{desc_txt}."
         if not prenom:
             msg = msg[0].upper() + msg[1:]
     else:
@@ -2005,10 +2022,17 @@ def _apply_intent_guardrails(
             'ton avis', 'votre avis', 'quel est ton avis', 'penses tu', 'tu penses',
             'que vaut', 'vaut le coup', 'parle moi de', 'decris moi', 'c est bien',
             'what do you think', 'your opinion', 'tell me about', 'your review',
+            'prix', 'combien coute', 'combien ca coute', 'en stock', 'disponible',
+            'disponibilite', 'dispo', 'available', 'in stock', 'contenance', 'format',
+            'composition de', 'notes de', 'contient',
         ))
         or predicted_intent == 'avis_produit'
     )
-    if has_avis_cue and not wants_to_buy_or_create:
+    asks_specific_stock = any(
+        phrase in norm for phrase in ('en stock', 'disponible', 'disponibilite', 'dispo', 'available', 'in stock')
+    )
+    has_named_stock_target = asks_specific_stock and bool(_clean_review_target(prompt))
+    if (has_avis_cue and not wants_to_buy_or_create) or has_named_stock_target:
         return 'avis_produit'
 
     # 2. Mots-clés produits forts (évite qu'un "bonjour, je veux un parfum..." soit classé en salutation)
@@ -2412,6 +2436,65 @@ def _latest_saved_feedback_proposal(
             merged = {**(saved if isinstance(saved, dict) else {}), **metadata}
             return message, kind, merged
     return None
+
+
+def _pending_product_question_context(
+    history: list[dict] | None,
+    current_prompt: str,
+) -> tuple[str, list[str]] | None:
+    """Relie une réponse client à la dernière question posée dans une demande produit."""
+    messages = list(history or [])
+    last_assistant_index = next(
+        (
+            index for index in range(len(messages) - 1, -1, -1)
+            if messages[index].get('role') == 'assistant'
+        ),
+        None,
+    )
+    if last_assistant_index is None or '?' not in (messages[last_assistant_index].get('content') or ''):
+        return None
+    question_index = last_assistant_index
+
+    previous_user_texts = []
+    earlier_questions = 0
+    for message in reversed(messages[:question_index]):
+        role = message.get('role')
+        content = (message.get('content') or '').strip()
+        if role == 'user' and content:
+            previous_user_texts.append(content)
+            if len(previous_user_texts) >= 4:
+                break
+        elif role == 'assistant' and '?' in content:
+            earlier_questions += 1
+            # Garder le besoin initial et la dernière précision (ex. budget).
+            if earlier_questions >= 2:
+                break
+
+    relevant = list(reversed(previous_user_texts))
+    intent = next(
+        (
+            detected
+            for text in reversed(relevant)
+            if (detected := _explicit_product_intent(text))
+        ),
+        None,
+    )
+    if not intent:
+        # Une question de suivi après une recommandation peut continuer cette
+        # catégorie même si le besoin initial était formulé sans nom de produit.
+        proposal = _latest_saved_feedback_proposal(messages, None)
+        proposal_intents = {
+            'custom': 'parfum_sur_mesure',
+            'offer_custom': 'parfum_sur_mesure',
+            'parfum_existant': 'parfum_existant',
+            'accessoire': 'accessoire',
+            'diffuseur': 'diffuseur',
+        }
+        intent = proposal_intents.get(proposal[1]) if proposal else None
+    if not intent:
+        return None
+
+    return intent, relevant
 
 
 def _resolve_recalled_proposal(
@@ -3125,6 +3208,184 @@ def _answer_composition_question(
     return _build_empty_response(msg)
 
 
+def _is_olfactory_compatibility_question(prompt: str) -> bool:
+    norm = normalize_text(prompt)
+    return any(
+        cue in norm
+        for cue in (
+            'concurrence entre', 'concurrence des odeurs', 'concurrencer',
+            'se font concurrence', 'se concurrencer', 'vont ensemble', 'va ensemble',
+            'compatible', 'compatibilite', 'accord entre', 'harmonie entre',
+            'se melanger', 'se melangent', 'se battre', 'se dominer', 'dominer',
+            'trop fortes ensemble', 'trop fort ensemble', 'clash', 'overpower',
+            'compete with each other', 'work well together', 'compatible together',
+            'blend well', 'clash with',
+        )
+    )
+
+
+def _answer_olfactory_compatibility_question(
+    prompt: str,
+    history: list[dict] | None,
+    lang: str,
+    prenom: str = '',
+    lexicon: dict | None = None,
+    saved_proposals: list[dict] | None = None,
+) -> dict | None:
+    """Analyse prudemment l'accord d'une formule précédente avec les données catalogue."""
+    if not _is_olfactory_compatibility_question(prompt):
+        return None
+
+    proposal = _latest_saved_feedback_proposal(history, saved_proposals)
+    if not proposal or proposal[1] != 'custom':
+        message = (
+            "Je peux vérifier l’accord, mais je ne retrouve pas la composition sur mesure concernée dans cette conversation. Peux-tu me renvoyer les noms des essences ?"
+            if lang == 'fr'
+            else "I can check how the blend fits together, but I cannot find the custom formula in this conversation. Could you share the essence names?"
+        )
+        return _build_empty_response(message)
+
+    metadata = proposal[2]
+    essence_lines = metadata.get('essences_pre_faites') or []
+    essence_ids = [
+        item.get('id') if isinstance(item, dict) else item
+        for item in essence_lines
+    ]
+    essence_ids = [item for item in essence_ids if item]
+    quantities = {
+        str(item.get('id')): item.get('quantite_ml')
+        for item in essence_lines if isinstance(item, dict) and item.get('id')
+    }
+    if not essence_ids:
+        return _build_empty_response(
+            "Je ne retrouve pas les essences de cette formule dans son historique. Peux-tu me renvoyer la composition ?"
+            if lang == 'fr'
+            else "I cannot retrieve the essences in that formula from its saved details. Could you share the formula again?"
+        )
+
+    from catalogue.models import Essence
+
+    essences = list(
+        Essence.objects.filter(id__in=essence_ids, actif=True)
+        .prefetch_related('tags_associes__tag')
+    )
+    by_id = {str(item.id): item for item in essences}
+    missing_ids = [str(item) for item in essence_ids if str(item) not in by_id]
+    if not essences:
+        return _build_empty_response(
+            "Je ne peux pas vérifier cette formule : les fiches de ses essences ne sont plus disponibles dans le catalogue."
+            if lang == 'fr'
+            else "I cannot check this formula because its essence records are no longer available in the catalog."
+        )
+
+    family_terms = {
+        'boisé': ('boise', 'woody'),
+        'floral': ('floral', 'fleuri'),
+        'frais': ('frais', 'fresh', 'leger', 'light'),
+        'épicé': ('epice', 'spicy'),
+        'fruité': ('fruite', 'fruity'),
+        'gourmand': ('gourmand', 'sucre', 'sweet'),
+        'ambré/oriental': ('ambre', 'oriental'),
+        'propre/musqué': ('propre', 'clean', 'doux', 'soft'),
+        'cuiré': ('cuir', 'leather'),
+    }
+    lexicon = lexicon or {}
+    profiles = []
+    missing_notes = []
+    for essence in essences:
+        note_parts = [
+            getattr(essence, 'notes_tete', ''),
+            getattr(essence, 'notes_coeur', ''),
+            getattr(essence, 'notes_fond', ''),
+            getattr(essence, 'description_ia', ''),
+            getattr(essence, 'description', ''),
+        ]
+        tags = []
+        for tag_associe in essence.tags_associes.all():
+            tag = getattr(tag_associe, 'tag', None)
+            if tag:
+                tags.extend([getattr(tag, 'nom', ''), getattr(tag_associe, 'valeur', '')])
+        note_text = ' '.join(str(part) for part in [*note_parts, *tags] if part).strip()
+        note_norm = normalize_text(note_text)
+        note_words = set(note_norm.split())
+        families = []
+        for family, aliases in family_terms.items():
+            terms = set()
+            for alias in aliases:
+                terms.update(normalize_text(term) for term in lexicon.get(alias, []))
+            if any(
+                term and (term in note_words or (len(term.split()) > 1 and term in note_norm))
+                for term in terms
+            ):
+                families.append(family)
+        has_notes = any(str(part).strip() for part in note_parts[:3]) or bool(tags)
+        if not has_notes:
+            missing_notes.append(essence.nom)
+        profiles.append({
+            'nom': essence.nom,
+            'notes': [str(part).strip() for part in note_parts[:3] if str(part).strip()],
+            'families': families,
+            'intensite': essence.intensite,
+            'quantite': quantities.get(str(essence.id)),
+        })
+
+    prefix = f"{prenom}, " if prenom else ''
+    names = ' et '.join(profile['nom'] for profile in profiles)
+    details = []
+    for profile in profiles:
+        family_text = ', '.join(profile['families']) or ('famille non renseignée' if lang == 'fr' else 'family not recorded')
+        notes_text = ', '.join(profile['notes'])
+        if lang == 'fr':
+            details.append(f"{profile['nom']} ({family_text}{'; notes : ' + notes_text if notes_text else ''})")
+        else:
+            details.append(f"{profile['nom']} ({family_text}{'; notes: ' + notes_text if notes_text else ''})")
+
+    if len(profiles) < 2:
+        conclusion = (
+            "Je ne peux pas comparer les essences : une seule fiche de la formule est actuellement disponible."
+            if lang == 'fr'
+            else "I cannot compare the essences because only one formula record is currently available."
+        )
+    elif missing_notes or missing_ids or not any(profile['families'] for profile in profiles):
+        conclusion = (
+            "Les fiches ne donnent pas assez d’informations olfactives pour conclure si les odeurs risquent de se dominer. Je préfère te le signaler plutôt que d’inventer une compatibilité."
+            if lang == 'fr'
+            else "The records do not contain enough scent information to tell whether one aroma may overpower another. I would rather say so than invent a compatibility judgment."
+        )
+    else:
+        common_families = set(profiles[0]['families'])
+        all_families = set()
+        for profile in profiles:
+            common_families &= set(profile['families'])
+            all_families.update(profile['families'])
+        if common_families:
+            family_text = ', '.join(sorted(common_families))
+            conclusion = (
+                f"Les fiches montrent un terrain commun {family_text}, ce qui peut donner de la continuité à l’accord. Les autres notes apportent du contraste ; cela ne signale pas en soi une concurrence entre les odeurs."
+                if lang == 'fr'
+                else f"The records show a shared {family_text} profile, which can give the blend continuity. The other notes add contrast; that alone does not mean the scents will clash."
+            )
+        else:
+            family_text = ', '.join(sorted(all_families))
+            conclusion = (
+                f"Les fiches décrivent des familles différentes ({family_text}). Cela indique un contraste, pas nécessairement une incompatibilité ; l’équilibre dépend aussi des proportions et du résultat réel une fois mélangé."
+                if lang == 'fr'
+                else f"The records describe different families ({family_text}). That suggests contrast, not necessarily incompatibility; balance also depends on proportions and the actual result when blended."
+            )
+
+    if lang == 'fr':
+        message = (
+            f"{prefix}j’ai retrouvé la formule {names} et vérifié les fiches en base. "
+            f"Profils enregistrés : {' ; '.join(details)}. {conclusion}"
+        )
+    else:
+        message = (
+            f"{prefix}I found the {names} formula and checked its catalog records. "
+            f"Recorded profiles: {'; '.join(details)}. {conclusion}"
+        )
+    return _build_empty_response(message)
+
+
 def recommander_local(
     prompt_utilisateur: str,
     history: list[dict] | None = None,
@@ -3144,6 +3405,15 @@ def recommander_local(
     lang = detecter_langue(prompt_utilisateur)
     prenom = ((client_info or {}).get('prenom') or '').strip()
     constraints = extraire_contraintes(prompt_utilisateur)
+    pending_product_context = None
+    normalized_pending_reply = normalize_text(prompt_utilisateur)
+    if (
+        not _is_pure_greeting_message(prompt_utilisateur)
+        and not _is_user_correction_or_dissatisfaction(prompt_utilisateur)
+        and not _explicit_product_intent(prompt_utilisateur)
+        and normalized_pending_reply not in {'merci', 'merci beaucoup', 'thanks', 'thank you', 'thank you very much'}
+    ):
+        pending_product_context = _pending_product_question_context(history, prompt_utilisateur)
 
     # Un refus d'une proposition catalogue déclenche une nouvelle recherche
     # dans la même catégorie, en excluant ce qui vient d'être proposé.
@@ -3261,6 +3531,17 @@ def recommander_local(
         )
         return _build_empty_response(message)
 
+    compatibility_answer = None if correction_sans_categorie else _answer_olfactory_compatibility_question(
+        prompt_utilisateur,
+        history,
+        lang,
+        prenom,
+        lexicon=lexicon,
+        saved_proposals=saved_proposals,
+    )
+    if compatibility_answer is not None:
+        return compatibility_answer
+
     composition_answer = None if correction_sans_categorie else _answer_composition_question(
         prompt_utilisateur,
         history,
@@ -3302,6 +3583,15 @@ def recommander_local(
     effective_prompt, intent, constraints = _enrich_query_from_context(
         effective_feedback_prompt, intent, constraints, history, resume
     )
+    if pending_product_context:
+        pending_intent, previous_request_texts = pending_product_context
+        intent = pending_intent
+        effective_prompt = ' '.join([*previous_request_texts, prompt_utilisateur]).strip()
+        # Les réponses successives (budget, contenance, notes, quantité) sont
+        # fusionnées avec la demande initiale avant la recherche catalogue.
+        for key, value in extraire_contraintes(effective_prompt).items():
+            if value not in (None, '', [], 0, False) and not constraints.get(key):
+                constraints[key] = value
 
     normalized_prompt = normalize_text(prompt_utilisateur)
     if (
