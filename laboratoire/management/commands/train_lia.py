@@ -1,12 +1,13 @@
 from pathlib import Path
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
 from catalogue.models import Accessoire, DiffuseurParfum, Essence, Flacon, LotEssence, Parfum
-from laboratoire.lia_local_model import TRAINING_DATA_PATH, train_and_save_model
+from laboratoire.lia_local_model import TRAINING_DATA_PATH
+from laboratoire.lia_model_lifecycle import prepare_model_candidate
 
 
 class Command(BaseCommand):
-    help = "Entraîne le modèle local Lia à partir de lia_training_data.json et optionnellement de l'historique des conversations."
+    help = "Prépare un modèle candidat et le compare au modèle actif sans le déployer."
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -17,7 +18,7 @@ class Command(BaseCommand):
         parser.add_argument(
             '--evaluate',
             action='store_true',
-            help="Lance une validation croisée (5-fold) et affiche la précision par intention.",
+            help="Option conservée pour compatibilité : les diagnostics sont toujours calculés.",
         )
         parser.add_argument(
             '--data-file',
@@ -28,41 +29,46 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         include_conversations = options['include_conversations']
-        evaluate = options['evaluate']
         data_file = Path(options['data_file'])
 
         if not data_file.exists():
-            self.stderr.write(self.style.ERROR(f"Fichier d'entraînement introuvable : {data_file}"))
-            return
+            raise CommandError(f"Fichier d'entraînement introuvable : {data_file}")
 
-        self.stdout.write(self.style.NOTICE("Entraînement du modèle local Lia en cours..."))
+        self.stdout.write(self.style.NOTICE("Préparation d'un candidat Lia; le modèle actif ne sera pas modifié..."))
+        try:
+            candidate = prepare_model_candidate(
+                data_path=data_file,
+                include_conversations=include_conversations,
+            )
+        except Exception as exc:
+            raise CommandError(f"Échec de la préparation du candidat Lia : {exc}") from exc
 
-        result = train_and_save_model(
-            data_path=data_file,
-            include_conversations=include_conversations,
-            evaluate=evaluate,
-        )
-
-        stats = result['training_stats']
+        stats = candidate.training_stats
+        report = candidate.evaluation_report
+        baseline = report.get('baseline') or {}
+        candidate_score = report.get('candidate') or {}
         self.stdout.write(
             self.style.SUCCESS(
-                f"Modèle sauvegardé dans {result['model_path']} "
-                f"({stats['num_samples']} exemples, {stats['num_classes']} intentions, "
+                f"Candidat #{candidate.pk} enregistré pour validation admin "
+                f"({stats.get('num_samples', 0)} exemples, {stats.get('num_classes', 0)} intentions, "
                 f"vocabulaire={stats.get('vocab_size', 0)}, "
-                f"conversations apprises={stats.get('conversation_samples_added', 0)})."
+                f"conversations apprises={stats.get('conversation_samples_added', 0)}). "
+                "Le modèle actif reste inchangé."
             )
         )
-
-        if result.get('evaluation'):
-            ev = result['evaluation']
+        self.stdout.write(
+            f"Jeu fixe ({report.get('case_count', 0)} cas) : actif "
+            f"{baseline.get('accuracy', 'indisponible')} → candidat "
+            f"{candidate_score.get('accuracy', 'indisponible')}; "
+            f"prévalidation={'OK' if report.get('passed') else 'régression ou référence absente'}."
+        )
+        cv = report.get('training_cross_validation') or {}
+        if cv:
             self.stdout.write(
-                self.style.SUCCESS(
-                    f"Validation croisée (5-fold) : {ev['correct']}/{ev['total']} "
-                    f"({ev['accuracy'] * 100:.1f}%)"
-                )
+                f"Diagnostic croisé des exemples d'entraînement (informatif) : "
+                f"{cv.get('correct', 0)}/{cv.get('total', 0)} "
+                f"({cv.get('accuracy', 0) * 100:.1f}%)."
             )
-            for intent_name, acc in sorted(ev.get('per_class', {}).items()):
-                self.stdout.write(f"  - {intent_name}: {acc * 100:.1f}%")
 
         # Diagnostic rapide du catalogue indexable en direct
         parfums_ok = Parfum.objects.filter(actif=True, stock_quantite__gt=0).count()

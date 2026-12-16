@@ -11,10 +11,10 @@ from rest_framework.test import APITestCase
 
 from catalogue.models import Accessoire, DiffuseurParfum, Essence, Flacon, LotEssence, Parfum, TypeAccessoire
 from laboratoire.lia_local_model import (
+    build_model_payload,
     detecter_langue,
     extraire_contraintes,
     recommander_local,
-    train_and_save_model,
 )
 from laboratoire.utils_ia import (
     demander_recommandation_ia,
@@ -576,7 +576,7 @@ class LiaLocalModelTests(TestCase):
         self.assertTrue(len(res['essences_pre_faites']) >= 1)
 
     def test_train_and_evaluate_accuracy(self):
-        result = train_and_save_model(evaluate=True)
+        result = build_model_payload()
         self.assertGreaterEqual(result['training_stats']['num_samples'], 200)
         self.assertGreaterEqual(result['evaluation']['accuracy'], 0.70)
 
@@ -1101,7 +1101,29 @@ class LiaLocalAPITests(APITestCase):
         self.assertEqual(budget_response.data['essences_pre_faites'], [])
 
     def test_management_command_train_lia(self):
-        call_command('train_lia', evaluate=True)
+        from laboratoire.models import LIAModelCandidate
+
+        candidate = LIAModelCandidate.objects.create(
+            status='pending',
+            model_payload={'version': 'candidate'},
+            training_stats={'num_samples': 10, 'num_classes': 2},
+            evaluation_report={
+                'case_count': 50,
+                'passed': True,
+                'baseline': {'accuracy': 0.8},
+                'candidate': {'accuracy': 0.9},
+                'training_cross_validation': {'correct': 9, 'total': 10, 'accuracy': 0.9},
+            },
+        )
+        with patch(
+            'laboratoire.management.commands.train_lia.prepare_model_candidate',
+            return_value=candidate,
+        ) as prepare:
+            call_command('train_lia', include_conversations=True, evaluate=True)
+        prepare.assert_called_once()
+        self.assertEqual(prepare.call_args.kwargs['include_conversations'], True)
+        candidate.refresh_from_db()
+        self.assertEqual(candidate.status, 'pending')
 
     def test_vider_discussion_et_isolation_utilisateur(self):
         from laboratoire.models import IAConversation, IAConversationMessage, IAConversationSummary

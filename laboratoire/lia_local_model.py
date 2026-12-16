@@ -978,15 +978,11 @@ def evaluate_classifier(samples: list[tuple[str, str]], folds: int = 5) -> dict:
     }
 
 
-def train_and_save_model(
+def build_model_payload(
     data_path: Path | None = None,
-    model_path: Path | None = None,
     include_conversations: bool = False,
-    evaluate: bool = False,
 ) -> dict:
-    """Entraîne le modèle local Lia et sauvegarde `laboratoire/lia_model.json`."""
-    global _CACHED_MODEL, _CACHED_MODEL_MTIME
-
+    """Construit un modèle en mémoire sans remplacer le modèle actuellement servi."""
     training_data = load_training_data(data_path)
     samples: list[tuple[str, str]] = []
     for intent_name, examples in (training_data.get('intents') or {}).items():
@@ -1003,8 +999,6 @@ def train_and_save_model(
     clf = LiaNaiveBayesIntentClassifier(alpha=0.05)
     fit_stats = clf.fit(samples)
 
-    eval_stats = evaluate_classifier(samples) if evaluate else None
-
     model_payload = {
         'version': training_data.get('version', '1.0.0'),
         'trained_at': datetime.now(dt_timezone.utc).isoformat(),
@@ -1016,6 +1010,25 @@ def train_and_save_model(
         'olfactory_lexicon': training_data.get('olfactory_lexicon', {}),
         'faq_responses': training_data.get('faq_responses', []),
     }
+    return {
+        'model_payload': model_payload,
+        'training_stats': model_payload['training_stats'],
+        'evaluation': evaluate_classifier(samples),
+    }
+
+
+def train_and_save_model(
+    data_path: Path | None = None,
+    model_path: Path | None = None,
+    include_conversations: bool = False,
+    evaluate: bool = False,
+) -> dict:
+    """Entraîne le modèle local Lia et sauvegarde `laboratoire/lia_model.json`."""
+    global _CACHED_MODEL, _CACHED_MODEL_MTIME
+
+    built = build_model_payload(data_path=data_path, include_conversations=include_conversations)
+    model_payload = built['model_payload']
+    eval_stats = built['evaluation'] if evaluate else None
 
     target_path = Path(model_path) if model_path else MODEL_PATH
     with _MODEL_LOCK:

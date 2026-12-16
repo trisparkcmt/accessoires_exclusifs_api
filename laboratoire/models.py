@@ -160,6 +160,8 @@ class ParfumPersonnalise(models.Model):
 
 class CouleurParfum(models.Model):
     """Couleurs proposées aux clients lors de la personnalisation d'un parfum."""
+    id = models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')
+
     nom = models.CharField(max_length=80, blank=True)
     code_hex = models.CharField(max_length=7, unique=True, help_text="Format attendu : #RRGGBB")
     actif = models.BooleanField(default=True)
@@ -328,3 +330,44 @@ class IAConversationSummary(models.Model):
 
     def __str__(self):
         return f"Résumé conv #{self.conversation_id} ({self.updated_at.strftime('%d/%m/%Y %H:%M')})"
+
+
+class LIAModelCandidate(models.Model):
+    id = models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')
+
+    STATUS_CHOICES = [
+        ('pending', 'À valider'),
+        ('active', 'Actif'),
+        ('superseded', 'Remplacé'),
+        ('rejected', 'Rejeté'),
+        ('rolled_back', 'Annulé par retour arrière'),
+        ('expired', 'Expiré'),
+    ]
+
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending', db_index=True)
+    model_payload = models.JSONField(default=dict, blank=True)
+    training_stats = models.JSONField(default=dict, blank=True)
+    evaluation_report = models.JSONField(default=dict, blank=True)
+    review_note = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    deployed_at = models.DateTimeField(null=True, blank=True)
+    rolled_back_at = models.DateTimeField(null=True, blank=True)
+    reviewed_by = models.ForeignKey(
+        'utilisateur.User', null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='lia_model_reviews',
+    )
+    previous_candidate = models.ForeignKey(
+        'self', null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='replacement_candidates',
+    )
+    backup_path = models.CharField(max_length=500, blank=True)
+
+    class Meta:
+        db_table = 'lia_model_candidate'
+        ordering = ['-created_at']
+        verbose_name = 'Modèle candidat de Lia'
+        verbose_name_plural = 'Modèles candidats de Lia'
+
+    def __str__(self):
+        return f"Candidat Lia #{self.pk} — {self.get_status_display()}"

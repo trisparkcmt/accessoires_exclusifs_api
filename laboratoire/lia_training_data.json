@@ -1,6 +1,6 @@
 {
   "version": "1.1.0",
-  "description": "Données d'entraînement éditables pour Numba AI (Modèle local Accessoires Exclusifs). Ajoutez vos exemples et lancez : python manage.py train_lia",
+  "description": "Données d'entraînement éditables pour Numba AI. Ajoutez vos exemples et lancez `python manage.py train_lia` pour préparer un candidat; un superadministrateur doit le valider dans Django Admin avant activation.",
   "intents": {
     "salutation": [
       "bonjour",

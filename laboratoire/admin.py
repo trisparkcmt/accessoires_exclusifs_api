@@ -1,12 +1,17 @@
-from django.contrib import admin
+from django.contrib import admin, messages
 from django.urls import reverse
 from django.utils.html import format_html
 from django.utils.safestring import mark_safe
+from .lia_model_lifecycle import (
+    activate_model_candidate,
+    reject_model_candidate,
+    rollback_model_candidate,
+)
 from .models import (
     ParfumPersonnalise, ParfumPersonnaliseLigne,
     EssencePersonnalisee, EssencePersonnaliseeLigne,
     IAConversation, IAConversationMessage, IAConversationSummary,
-    CouleurParfum,
+    CouleurParfum, LIAModelCandidate,
 )
 
 
@@ -260,3 +265,125 @@ class IAConversationSummaryAdmin(admin.ModelAdmin):
     def vider_resumes(self, request, queryset):
         updated = queryset.update(summary_text='')
         self.message_user(request, f"{updated} résumé(s) vidé(s).")
+
+
+@admin.register(LIAModelCandidate)
+class LIAModelCandidateAdmin(admin.ModelAdmin):
+    list_display = (
+        'id',
+        'status',
+        'created_at',
+        'reviewed_by',
+        'evaluation_status',
+        'candidate_accuracy',
+        'baseline_accuracy',
+    )
+    list_filter = ('status', 'created_at', 'reviewed_at')
+    readonly_fields = (
+        'status',
+        'model_payload',
+        'training_stats',
+        'evaluation_report',
+        'created_at',
+        'reviewed_at',
+        'deployed_at',
+        'rolled_back_at',
+        'reviewed_by',
+        'previous_candidate',
+        'backup_path',
+    )
+    fields = readonly_fields + ('review_note',)
+    actions = ('activate_candidates', 'reject_candidates', 'rollback_candidates')
+
+    def has_module_permission(self, request):
+        return bool(request.user.is_active and request.user.is_superuser)
+
+    def has_view_permission(self, request, obj=None):
+        return bool(request.user.is_active and request.user.is_superuser)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return bool(request.user.is_active and request.user.is_superuser)
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    @admin.display(description='Évaluation')
+    def evaluation_status(self, obj):
+        report = obj.evaluation_report or {}
+        if not report.get('baseline'):
+            return 'Référence active indisponible'
+        return 'Prévalidation OK' if report.get('passed') else 'Régression à examiner'
+
+    @admin.display(description='Précision candidat')
+    def candidate_accuracy(self, obj):
+        return (obj.evaluation_report or {}).get('candidate', {}).get('accuracy')
+
+    @admin.display(description='Précision actif')
+    def baseline_accuracy(self, obj):
+        return (obj.evaluation_report or {}).get('baseline', {}).get('accuracy')
+
+    @admin.action(description='Activer le candidat sélectionné')
+    def activate_candidates(self, request, queryset):
+        if not request.user.is_active or not request.user.is_superuser:
+            self.message_user(request, 'Action réservée au superadministrateur.', level=messages.ERROR)
+            return
+        if queryset.count() != 1:
+            self.message_user(request, 'Sélectionnez un seul candidat à activer.', level=messages.ERROR)
+            return
+        candidate = queryset.first()
+        try:
+            backup = activate_model_candidate(
+                candidate,
+                reviewer=request.user,
+                note=candidate.review_note,
+            )
+        except (PermissionError, ValueError, OSError) as exc:
+            self.message_user(request, str(exc), level=messages.ERROR)
+            return
+        detail = f' Sauvegarde précédente : {backup}.' if backup else ' Aucun modèle précédent à sauvegarder.'
+        self.message_user(request, f'Le modèle Lia candidat #{candidate.pk} est actif.{detail}')
+
+    @admin.action(description='Rejeter les candidats sélectionnés')
+    def reject_candidates(self, request, queryset):
+        if not request.user.is_active or not request.user.is_superuser:
+            self.message_user(request, 'Action réservée au superadministrateur.', level=messages.ERROR)
+            return
+        rejected = 0
+        errors = []
+        for candidate in queryset:
+            try:
+                reject_model_candidate(
+                    candidate,
+                    reviewer=request.user,
+                    note=candidate.review_note,
+                )
+                rejected += 1
+            except (PermissionError, ValueError) as exc:
+                errors.append(f'Candidat #{candidate.pk} : {exc}')
+        if rejected:
+            self.message_user(request, f'{rejected} candidat(s) Lia rejeté(s).')
+        if errors:
+            self.message_user(request, ' '.join(errors), level=messages.ERROR)
+
+    @admin.action(description='Restaurer la sauvegarde du modèle sélectionné')
+    def rollback_candidates(self, request, queryset):
+        if not request.user.is_active or not request.user.is_superuser:
+            self.message_user(request, 'Action réservée au superadministrateur.', level=messages.ERROR)
+            return
+        if queryset.count() != 1:
+            self.message_user(request, 'Sélectionnez un seul modèle actif à restaurer.', level=messages.ERROR)
+            return
+        candidate = queryset.first()
+        try:
+            rollback_model_candidate(
+                candidate,
+                reviewer=request.user,
+                note=candidate.review_note,
+            )
+        except (PermissionError, ValueError, OSError) as exc:
+            self.message_user(request, str(exc), level=messages.ERROR)
+            return
+        self.message_user(request, f'Le modèle Lia précédent a été restauré depuis le candidat #{candidate.pk}.')
