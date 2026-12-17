@@ -32,7 +32,8 @@ class Command(BaseCommand):
         data_file = Path(options['data_file'])
 
         if not data_file.exists():
-            raise CommandError(f"Fichier d'entraînement introuvable : {data_file}")
+            self.stderr.write(self.style.ERROR(f"Fichier d'entraînement introuvable : {data_file}"))
+            return
 
         self.stdout.write(self.style.NOTICE("Préparation d'un candidat Lia; le modèle actif ne sera pas modifié..."))
         try:

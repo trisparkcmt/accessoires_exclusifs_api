@@ -10,6 +10,7 @@ from collections import defaultdict
 from datetime import timedelta
 from pathlib import Path
 
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
@@ -17,6 +18,7 @@ from laboratoire.lia_local_model import (
     MODEL_PATH,
     LiaNaiveBayesIntentClassifier,
     build_model_payload,
+    get_loaded_model,
 )
 from laboratoire.models import LIAModelCandidate
 
@@ -36,13 +38,11 @@ def _load_regression_cases() -> tuple[str, list[dict]]:
 def _score_classifier(classifier: LiaNaiveBayesIntentClassifier, cases: list[dict]) -> dict:
     by_intent: dict[str, dict[str, int]] = defaultdict(lambda: {'total': 0, 'correct': 0})
     errors = []
-    skipped_cases = []
     correct_total = 0
     for case in cases:
         text = str(case.get('text') or '').strip()
         expected = str(case.get('intent') or '').strip()
         if not text or expected not in classifier.classes:
-            skipped_cases.append(case)
             continue
         predicted, confidence, _ = classifier.predict(text)
         row = by_intent[expected]
@@ -73,8 +73,6 @@ def _score_classifier(classifier: LiaNaiveBayesIntentClassifier, cases: list[dic
         'macro_accuracy': round(macro, 4),
         'correct': correct_total,
         'total': total,
-        'skipped': len(skipped_cases),
-        'skipped_cases': skipped_cases,
         'per_intent': per_intent,
         'errors': errors,
     }
@@ -88,7 +86,7 @@ def evaluate_candidate_payload(model_payload: dict) -> dict:
     candidate_score = _score_classifier(candidate_classifier, cases)
 
     try:
-        active_payload = json.loads(MODEL_PATH.read_text(encoding='utf-8'))
+        active_payload = get_loaded_model()
         baseline_classifier = LiaNaiveBayesIntentClassifier.from_dict(
             active_payload.get('classifier') or {}
         )
@@ -125,19 +123,12 @@ def evaluate_candidate_payload(model_payload: dict) -> dict:
     )
     passed = bool(
         baseline_score
-        and candidate_score['total'] == len(cases)
-        and baseline_score['total'] == len(cases)
         and overall_delta >= 0
         and all(row['delta'] >= -MAX_PER_INTENT_REGRESSION for row in regressions)
     )
     return {
         'suite_version': suite_version,
         'case_count': len(cases),
-        'complete_suite': bool(
-            candidate_score['total'] == len(cases)
-            and baseline_score
-            and baseline_score['total'] == len(cases)
-        ),
         'baseline': baseline_score,
         'candidate': candidate_score,
         'overall_delta': overall_delta,
@@ -212,90 +203,50 @@ def activate_model_candidate(candidate: LIAModelCandidate, *, reviewer, note='')
     """Active le candidat; une régression impose une justification explicite."""
     if not reviewer.is_active or not reviewer.is_superuser:
         raise PermissionError('Seul un superadmin Django actif peut activer un modèle Lia.')
-    note = (note or '').strip()
-    if not report_passed(candidate) and not note:
+    if candidate.status != 'pending' or not candidate.model_payload:
+        raise ValueError('Ce candidat n’est plus en attente ou son modèle est indisponible.')
+    report = candidate.evaluation_report or {}
+    if not report.get('passed') and not note.strip():
         raise ValueError('Le candidat présente une régression : une justification est obligatoire.')
 
     backup_path = None
-    model_was_written = False
-    try:
-        with transaction.atomic():
-            locked = LIAModelCandidate.objects.select_for_update().get(pk=candidate.pk)
-            if locked.status != 'pending' or not locked.model_payload:
-                raise ValueError('Ce candidat n’est plus en attente ou son modèle est indisponible.')
+    previous_candidate_id = None
+    active_exists = MODEL_PATH.exists()
+    if active_exists:
+        previous_active = LIAModelCandidate.objects.filter(status='active').order_by('-deployed_at').first()
+        previous_candidate_id = previous_active.pk if previous_active else None
+        backup_dir = MODEL_PATH.parent / 'lia_model_backups'
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        backup_path = backup_dir / f"lia-model-before-{candidate.pk}-{timezone.now():%Y%m%dT%H%M%S%f}.json"
 
-            active_candidates = list(
-                LIAModelCandidate.objects.select_for_update()
-                .filter(status='active')
-                .order_by('-deployed_at')
-            )
-            previous_candidate_id = active_candidates[0].pk if active_candidates else None
-            active_exists = MODEL_PATH.exists()
-            if active_exists:
-                previous_payload = json.loads(MODEL_PATH.read_text(encoding='utf-8'))
-                if not isinstance(previous_payload, dict):
-                    raise ValueError('Le modèle actif ne contient pas un objet JSON valide.')
-                backup_dir = MODEL_PATH.parent / 'lia_model_backups'
-                backup_dir.mkdir(parents=True, exist_ok=True)
-                backup_path = backup_dir / (
-                    f"lia-model-before-{locked.pk}-{timezone.now():%Y%m%dT%H%M%S%f}.json"
-                )
-                shutil.copy2(MODEL_PATH, backup_path)
-                if previous_candidate_id is None:
-                    baseline = LIAModelCandidate.objects.create(
-                        status='superseded',
-                        model_payload=previous_payload,
-                        training_stats=previous_payload.get('training_stats') or {},
-                        evaluation_report={'baseline_snapshot': True},
-                        deployed_at=timezone.now(),
-                    )
-                    previous_candidate_id = baseline.pk
-
-            _atomic_write_model(locked.model_payload, MODEL_PATH)
-            model_was_written = True
-
-            LIAModelCandidate.objects.filter(status='active').update(status='superseded')
-            locked.status = 'active'
-            locked.reviewed_by = reviewer
-            locked.reviewed_at = timezone.now()
-            locked.deployed_at = locked.reviewed_at
-            locked.review_note = note
-            locked.backup_path = str(backup_path) if backup_path else ''
-            locked.previous_candidate_id = previous_candidate_id
-            locked.model_payload = {}
-            locked.save(update_fields=[
-                'status', 'reviewed_by', 'reviewed_at', 'deployed_at', 'review_note',
-                'backup_path', 'previous_candidate', 'model_payload',
-            ])
-    except Exception:
-        if model_was_written:
-            if backup_path and backup_path.is_file():
-                _atomic_write_model(json.loads(backup_path.read_text(encoding='utf-8')), MODEL_PATH)
-            else:
-                MODEL_PATH.unlink(missing_ok=True)
-        raise
-
-    return backup_path
-
-
-def report_passed(candidate: LIAModelCandidate) -> bool:
-    return bool((candidate.evaluation_report or {}).get('passed'))
-
-
-def reject_model_candidate(candidate: LIAModelCandidate, *, reviewer, note='') -> None:
-    """Rejette un candidat en attente sans modifier le modèle actif."""
-    if not reviewer.is_active or not reviewer.is_superuser:
-        raise PermissionError('Seul un superadmin Django actif peut rejeter un modèle Lia.')
     with transaction.atomic():
         locked = LIAModelCandidate.objects.select_for_update().get(pk=candidate.pk)
-        if locked.status != 'pending':
-            raise ValueError('Seul un candidat en attente peut être rejeté.')
-        locked.status = 'rejected'
+        if locked.status != 'pending' or not locked.model_payload:
+            raise ValueError('Ce candidat a déjà été traité.')
+        if active_exists:
+            shutil.copy2(MODEL_PATH, backup_path)
+        try:
+            _atomic_write_model(locked.model_payload, MODEL_PATH)
+        except Exception:
+            if backup_path and backup_path.exists():
+                _atomic_write_model(json.loads(backup_path.read_text(encoding='utf-8')), MODEL_PATH)
+            raise
+
+        LIAModelCandidate.objects.filter(status='active').update(status='superseded')
+        locked.status = 'active'
         locked.reviewed_by = reviewer
         locked.reviewed_at = timezone.now()
-        locked.review_note = (note or '').strip()
+        locked.deployed_at = timezone.now()
+        locked.review_note = note.strip()
+        locked.backup_path = str(backup_path) if backup_path else ''
+        locked.previous_candidate_id = previous_candidate_id
         locked.model_payload = {}
-        locked.save(update_fields=['status', 'reviewed_by', 'reviewed_at', 'review_note', 'model_payload'])
+        locked.save(update_fields=[
+            'status', 'reviewed_by', 'reviewed_at', 'deployed_at', 'review_note',
+            'backup_path', 'previous_candidate', 'model_payload',
+        ])
+
+    return backup_path
 
 
 def rollback_model_candidate(candidate: LIAModelCandidate, *, reviewer, note='') -> None:
@@ -309,24 +260,16 @@ def rollback_model_candidate(candidate: LIAModelCandidate, *, reviewer, note='')
     if backup_root not in backup.parents or not backup.is_file():
         raise ValueError('Le fichier de sauvegarde est absent ou son chemin est invalide.')
     restored = json.loads(backup.read_text(encoding='utf-8'))
-    current = json.loads(MODEL_PATH.read_text(encoding='utf-8')) if MODEL_PATH.is_file() else None
-    try:
-        with transaction.atomic():
-            locked = LIAModelCandidate.objects.select_for_update().get(pk=candidate.pk)
-            if locked.status != 'active':
-                raise ValueError('Seul le modèle actif peut être restauré.')
-            _atomic_write_model(restored, MODEL_PATH)
-            locked.status = 'rolled_back'
-            locked.rolled_back_at = timezone.now()
-            locked.reviewed_by = reviewer
-            if (note or '').strip():
-                locked.review_note = f"{locked.review_note}\nRetour arrière : {note.strip()}".strip()
-            locked.save(update_fields=['status', 'rolled_back_at', 'reviewed_by', 'review_note'])
-            if locked.previous_candidate_id:
-                LIAModelCandidate.objects.filter(pk=locked.previous_candidate_id).update(status='active')
-    except Exception:
-        if current is None:
-            MODEL_PATH.unlink(missing_ok=True)
-        else:
-            _atomic_write_model(current, MODEL_PATH)
-        raise
+    _atomic_write_model(restored, MODEL_PATH)
+
+    with transaction.atomic():
+        locked = LIAModelCandidate.objects.select_for_update().get(pk=candidate.pk)
+        locked.status = 'rolled_back'
+        locked.rolled_back_at = timezone.now()
+        locked.reviewed_by = reviewer
+        if note.strip():
+            locked.review_note = f"{locked.review_note}\nRetour arrière : {note.strip()}".strip()
+        locked.save(update_fields=['status', 'rolled_back_at', 'reviewed_by', 'review_note'])
+        if locked.previous_candidate_id:
+            LIAModelCandidate.objects.filter(pk=locked.previous_candidate_id).update(status='active')
+

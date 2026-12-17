@@ -7,7 +7,6 @@ class Migration(migrations.Migration):
 
     dependencies = [
         ('laboratoire', '0008_iaconversation_state'),
-        ('laboratoire', '0010_couleurparfum'),
         migrations.swappable_dependency(settings.AUTH_USER_MODEL),
     ]
 

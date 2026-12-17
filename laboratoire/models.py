@@ -160,8 +160,6 @@ class ParfumPersonnalise(models.Model):
 
 class CouleurParfum(models.Model):
     """Couleurs proposées aux clients lors de la personnalisation d'un parfum."""
-    id = models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')
-
     nom = models.CharField(max_length=80, blank=True)
     code_hex = models.CharField(max_length=7, unique=True, help_text="Format attendu : #RRGGBB")
     actif = models.BooleanField(default=True)
@@ -333,8 +331,6 @@ class IAConversationSummary(models.Model):
 
 
 class LIAModelCandidate(models.Model):
-    id = models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')
-
     STATUS_CHOICES = [
         ('pending', 'À valider'),
         ('active', 'Actif'),
