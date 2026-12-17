@@ -3,7 +3,7 @@ Moteur IA local et entraînable pour Lia (Accessoires Exclusifs).
 
 Conçu pour tourner sans GPU ni appel API externe sur un VPS standard (< 50 Mo RAM, < 30 ms/requête) :
 1. Classifieur d'intention supervisé (Naive Bayes Multinomial + TF-IDF unigrammes/bigrammes/n-grammes caractères)
-   entraîné à partir de `laboratoire/lia_training_data.json` et des conversations clients passées.
+   entraîné uniquement à partir de `laboratoire/lia_training_data.json`.
 2. Extracteur de contraintes (langue FR/EN du message courant, budget, contenance ml, genre, intensité, exclusions).
 3. Moteur de recherche & scoring olfactif multi-critères sur le catalogue réel en base
    (Parfum, Essence + LotEssence en stock, Flacon, Accessoire, DiffuseurParfum).
@@ -825,107 +825,6 @@ def _is_composition_blend_request(text: str) -> bool:
     )
 
 
-def _is_complaint_without_corrected_intent(text: str) -> bool:
-    """Écarte les plaintes sans nouvelle intention exploitable pour l'entraînement."""
-    norm = normalize_text(text)
-    complaint_cues = (
-        'pas ca', 'c est pas ca', 'ce n est pas ca', 'tu ne comprends pas',
-        'tu comprends pas', 'tu m as pas compris', 'tu ma pas compris',
-        'tu te trompes', 'tu t es trompe', 'mauvaise reponse', 'n importe quoi',
-        'rien a voir', 'not what i', 'you misunderstood', 'wrong',
-    )
-    if not any(cue in norm for cue in complaint_cues):
-        return False
-
-    corrected_intent_cues = (
-        'je veux', 'je voulais', 'je cherche', 'je prefere', 'j ai demande',
-        'j avais demande', 'non un ', 'non une ', 'non des ', 'plutot un ',
-        'plutot une ', 'parfum deja fait', 'parfum existant', 'pret a l emploi',
-        'i want', 'i wanted', 'i asked for', 'i meant',
-    )
-    return not any(cue in norm for cue in corrected_intent_cues)
-
-
-def _infer_label_from_metadata(meta: dict | None) -> str | None:
-    if not isinstance(meta, dict):
-        return None
-    if (meta.get('flacon_id') or 0) > 0 and meta.get('essences_pre_faites'):
-        return 'parfum_sur_mesure'
-    if meta.get('parfums_existants_recommandes'):
-        return 'parfum_existant'
-    if meta.get('diffuseurs') and not meta.get('accessoires'):
-        return 'diffuseur'
-    if meta.get('accessoires'):
-        return 'accessoire'
-    return None
-
-
-def collect_conversation_training_samples(limit: int = 300) -> list[tuple[str, str]]:
-    """
-    Extrait automatiquement les vraies demandes clients réussies depuis IAConversationMessage
-    pour enrichir le classifieur local (distillation depuis les échanges passés).
-    Ignore les échanges suivis d'une correction/insatisfaction client, ne retient jamais
-    les salutations pures, et ré-étiquette la demande initiale lorsque la correction suivante aboutit.
-    """
-    samples: list[tuple[str, str]] = []
-    try:
-        from laboratoire.models import IAConversationMessage
-
-        conversations = (
-            IAConversationMessage.objects
-            .order_by('conversation_id', 'created_at')
-            .values('conversation_id', 'role', 'content', 'metadata')
-        )
-
-        # Grouper les échanges (user_text, label) par conversation
-        exchanges_by_conv: dict[int, list[tuple[str, str | None]]] = defaultdict(list)
-        prev_user_by_conv: dict[int, str] = {}
-        for msg in conversations:
-            conv_id = msg['conversation_id']
-            if msg['role'] == 'user':
-                prev_user_by_conv[conv_id] = msg['content']
-            elif msg['role'] == 'assistant' and conv_id in prev_user_by_conv:
-                user_text = (prev_user_by_conv.pop(conv_id) or '').strip()
-                if not user_text:
-                    continue
-                label = _infer_label_from_metadata(msg.get('metadata'))
-                exchanges_by_conv[conv_id].append((user_text, label))
-
-        for exchanges in exchanges_by_conv.values():
-            for idx, (user_text, label) in enumerate(exchanges):
-                if (
-                    not label
-                    or _is_pure_greeting_message(user_text)
-                    or _is_complaint_without_corrected_intent(user_text)
-                ):
-                    continue
-
-                # Vérifier si le client a corrigé ou contesté cette réponse juste au tour suivant
-                next_exchange = exchanges[idx + 1] if (idx + 1) < len(exchanges) else None
-                if next_exchange is not None:
-                    next_user_text, next_label = next_exchange
-                    if _is_user_correction_or_dissatisfaction(next_user_text):
-                        # Ne pas renforcer la mauvaise réponse : si la correction suivante a abouti
-                        # sans être elle-même contestée ensuite, associer la phrase initiale à la vraie intention
-                        after_next = exchanges[idx + 2] if (idx + 2) < len(exchanges) else None
-                        correction_also_rejected = (
-                            after_next is not None
-                            and _is_user_correction_or_dissatisfaction(after_next[0])
-                        )
-                        if next_label and next_label != label and not correction_also_rejected:
-                            samples.append((user_text, next_label))
-                        continue
-
-                samples.append((user_text, label))
-                if len(samples) >= limit:
-                    break
-            if len(samples) >= limit:
-                break
-    except Exception as exc:
-        logger.debug(f"[LIA LOCAL] Impossible de lire IAConversationMessage: {exc}")
-    return samples[:limit]
-
-
 def evaluate_classifier(samples: list[tuple[str, str]], folds: int = 5) -> dict:
     """Évalue la précision du classifieur par validation croisée stratifiée."""
     if len(samples) < folds:
@@ -980,7 +879,6 @@ def evaluate_classifier(samples: list[tuple[str, str]], folds: int = 5) -> dict:
 
 def build_model_payload(
     data_path: Path | None = None,
-    include_conversations: bool = False,
 ) -> dict:
     """Construit un modèle en mémoire sans remplacer le modèle actuellement servi."""
     training_data = load_training_data(data_path)
@@ -990,12 +888,6 @@ def build_model_payload(
             if isinstance(ex, str) and ex.strip():
                 samples.append((ex.strip(), intent_name))
 
-    conv_count = 0
-    if include_conversations:
-        conv_samples = collect_conversation_training_samples()
-        conv_count = len(conv_samples)
-        samples.extend(conv_samples)
-
     clf = LiaNaiveBayesIntentClassifier(alpha=0.05)
     fit_stats = clf.fit(samples)
 
@@ -1004,7 +896,7 @@ def build_model_payload(
         'trained_at': datetime.now(dt_timezone.utc).isoformat(),
         'training_stats': {
             **fit_stats,
-            'conversation_samples_added': conv_count,
+            'conversation_samples_added': 0,
         },
         'classifier': clf.to_dict(),
         'olfactory_lexicon': training_data.get('olfactory_lexicon', {}),
@@ -1020,13 +912,12 @@ def build_model_payload(
 def train_and_save_model(
     data_path: Path | None = None,
     model_path: Path | None = None,
-    include_conversations: bool = False,
     evaluate: bool = False,
 ) -> dict:
     """Entraîne le modèle local Lia et sauvegarde `laboratoire/lia_model.json`."""
     global _CACHED_MODEL, _CACHED_MODEL_MTIME
 
-    built = build_model_payload(data_path=data_path, include_conversations=include_conversations)
+    built = build_model_payload(data_path=data_path)
     model_payload = built['model_payload']
     eval_stats = built['evaluation'] if evaluate else None
 

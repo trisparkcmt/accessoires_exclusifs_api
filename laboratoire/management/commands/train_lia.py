@@ -11,11 +11,6 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument(
-            '--include-conversations',
-            action='store_true',
-            help="Inclut les échanges passés réussis de IAConversationMessage dans l'entraînement.",
-        )
-        parser.add_argument(
             '--evaluate',
             action='store_true',
             help="Option conservée pour compatibilité : les diagnostics sont toujours calculés.",
@@ -28,7 +23,6 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
-        include_conversations = options['include_conversations']
         data_file = Path(options['data_file'])
 
         if not data_file.exists():
@@ -39,7 +33,6 @@ class Command(BaseCommand):
         try:
             candidate = prepare_model_candidate(
                 data_path=data_file,
-                include_conversations=include_conversations,
             )
         except Exception as exc:
             raise CommandError(f"Échec de la préparation du candidat Lia : {exc}") from exc
@@ -53,7 +46,7 @@ class Command(BaseCommand):
                 f"Candidat #{candidate.pk} enregistré pour validation admin "
                 f"({stats.get('num_samples', 0)} exemples, {stats.get('num_classes', 0)} intentions, "
                 f"vocabulaire={stats.get('vocab_size', 0)}, "
-                f"conversations apprises={stats.get('conversation_samples_added', 0)}). "
+                "aucune conversation client utilisée). "
                 "Le modèle actif reste inchangé."
             )
         )

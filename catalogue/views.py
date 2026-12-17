@@ -29,6 +29,7 @@ from .permissions import IsAdminOrReadOnly, IsAdmin, IsAdminOrServeuse, IsAdminO
 from utilisateur.permissions import is_active_serveuse
 
 from .models import CategorieParfum, LotEssence, Parfum, Essence, Accessoire, Flacon, Favori, Ingredient, ProduitFiniEssence, FormatGrosEssence, PalierPrixGros, VenteGrosConfig, Tag, TypeAccessoire, TypeFlacon, NotificationCatalogue, MouvementStock, EntrepriseInfo
+from .vente_gros import HEADER_VENTE_TYPE, requete_vente_gros, reponse_vente_gros
 from .serializers import (
     AccessoireAdminDetailSerializer, AccessoireAdminListSerializer, AccessoirePublicDetailSerializer, AccessoirePublicListSerializer, AccessoireSimilaireSerializer, CategorieParfumSerializer, EssenceLaboDetailSerializer, EssenceLaboListSerializer, LotEssenceSerializer, ParfumAdminDetailSerializer, ParfumAdminListSerializer, ParfumPublicDetailSerializer, ParfumPublicListSerializer, ParfumSerializer, EssenceSerializer, EssencePublicSerializer,
     AccessoireSerializer, FlaconSerializer, FlaconPublicSerializer, FlaconAdminSerializer, ParfumSimilaireSerializer, EssenceCreateFullSerializer, EssenceBulkImageSerializer,
@@ -249,6 +250,8 @@ class ParfumViewSet(viewsets.ModelViewSet):
         
         request = getattr(self, 'request', None)
         user = request.user if request else None
+        if request and reponse_vente_gros(request) and not requete_vente_gros(request):
+            return Parfum.objects.none()
 
         if is_privileged_dashboard_user(request):
             # L'admin ne voit QUE les parfums globaux (sans boutique) dans son catalogue.
@@ -681,6 +684,9 @@ class ProduitFiniEssenceViewSet(viewsets.ModelViewSet):
         from utilisateur.permissions import is_privileged_dashboard_user
         from django.db.models import Sum, F, Q, DecimalField
         from django.db.models.functions import Coalesce
+
+        if reponse_vente_gros(self.request) and not requete_vente_gros(self.request):
+            return ProduitFiniEssence.objects.none()
 
         if is_privileged_dashboard_user(self.request):
             return ProduitFiniEssence.objects.all().select_related('essence')
@@ -2103,6 +2109,8 @@ class FormatGrosEssenceViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         qs = FormatGrosEssence.objects.select_related('essence')
+        if self.request.method == 'GET' and not requete_vente_gros(self.request):
+            return qs.none()
         if self.request.user.is_authenticated and (self.request.user.is_staff or is_active_serveuse(self.request.user)):
             return qs
         return qs.filter(actif=True, essence__actif=True)
@@ -2116,15 +2124,20 @@ class PalierPrixGrosViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         qs = PalierPrixGros.objects.select_related('content_type')
+        is_privileged = self.request.user.is_authenticated and (
+            self.request.user.is_staff or is_active_serveuse(self.request.user)
+        )
+        if self.request.method == 'GET' and not requete_vente_gros(self.request):
+            return qs.none()
         kind = self.request.query_params.get('type_produit')
         product_id = self.request.query_params.get('produit_id')
         model_by_kind = {'parfum': Parfum, 'huile': ProduitFiniEssence, 'format_essence': FormatGrosEssence}
         if kind in model_by_kind and product_id:
             ct = ContentType.objects.get_for_model(model_by_kind[kind])
             qs = qs.filter(content_type=ct, object_id=product_id)
-        elif not (self.request.user.is_authenticated and (self.request.user.is_staff or is_active_serveuse(self.request.user))):
+        elif not is_privileged:
             return qs.none()
-        if not (self.request.user.is_authenticated and (self.request.user.is_staff or is_active_serveuse(self.request.user))):
+        if not is_privileged:
             qs = qs.filter(actif=True)
         return qs
 
@@ -2147,6 +2160,11 @@ class CalculerPrixGrosView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request):
+        if not requete_vente_gros(request):
+            return Response(
+                {"detail": f"Cette opération exige l'en-tête {HEADER_VENTE_TYPE}: gros."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         kind = request.data.get('type_produit')
         product_id = request.data.get('produit_id')
         try:

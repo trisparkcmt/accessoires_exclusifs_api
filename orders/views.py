@@ -44,6 +44,7 @@ from orders.serializers import (
     CommanderCompositionDirecteSerializer,
     PasserCommandeCompositionDirecteSerializer
 )
+from catalogue.vente_gros import HEADER_VENTE_TYPE, requete_vente_gros
 from utilisateur.permissions import CommandePermission, is_active_serveuse
 from rest_framework import viewsets
 from rest_framework.permissions import AllowAny, IsAuthenticated, BasePermission
@@ -111,6 +112,11 @@ class AjouterParfumView(APIView):
         parfum = serializer.validated_data['parfum_obj']
         quantite = serializer.validated_data['quantite']
         vente_gros = serializer.validated_data.get('vente_gros', False)
+        if vente_gros and not requete_vente_gros(request):
+            return Response(
+                {"detail": f"Les ajouts en gros exigent l'en-tête {HEADER_VENTE_TYPE}: gros."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         from catalogue.models import prix_unitaire_avec_palier_gros
         
         with transaction.atomic():
@@ -207,6 +213,11 @@ class AjouterProduitFiniEssenceView(APIView):
         produit = serializer.validated_data['produit_fini_essence_obj']
         quantite = serializer.validated_data['quantite']
         vente_gros = serializer.validated_data.get('vente_gros', False)
+        if vente_gros and not requete_vente_gros(request):
+            return Response(
+                {"detail": f"Les ajouts en gros exigent l'en-tête {HEADER_VENTE_TYPE}: gros."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         from catalogue.models import prix_unitaire_avec_palier_gros
         
         with transaction.atomic():
@@ -249,6 +260,11 @@ class AjouterFormatGrosEssenceView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request, *args, **kwargs):
+        if not requete_vente_gros(request):
+            return Response(
+                {"detail": f"Les ajouts en gros exigent l'en-tête {HEADER_VENTE_TYPE}: gros."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         serializer = AjouterFormatGrosEssenceSerializer(data=request.data, context={'request': request})
         serializer.is_valid(raise_exception=True)
         panier_id = serializer.validated_data.get('panier_id')
@@ -796,6 +812,8 @@ class CommandeDetailView(APIView):
 
             # 2. Rejet de la tentative de retour à 'en_attente'
             nouveau_statut = data.get('statut')
+            if data.get('action') == 'annuler':
+                nouveau_statut = 'annulée'
             if nouveau_statut == 'en_attente' and commande.statut != 'en_attente':
                 return Response(
                     {"detail": "Dès qu'une commande quitte le statut 'en attente', elle ne peut plus y revenir."},
@@ -835,6 +853,8 @@ class CommandeDetailView(APIView):
                 'statut_paiement', 'commission_statut'
             }
             update_data = {k: v for k, v in data.items() if k in allowed_fields}
+            if data.get('action') == 'annuler':
+                update_data['statut'] = 'annulée'
 
             if 'livreur' in update_data:
                 if update_data['livreur'] is not None:

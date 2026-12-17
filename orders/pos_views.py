@@ -5,7 +5,7 @@ from django.conf import settings
 from backend.search import filter_accent_search
 
 from catalogue.models import Parfum, Accessoire, ProduitFiniEssence, DiffuseurParfum
-from orders.pos_serializers import POSCommandeCreateSerializer
+from orders.pos_serializers import POSCommandeCreateSerializer, calculer_totaux_pos
 from orders.serializers import CommandeSerializer
 from utilisateur.permissions import IsSuperadminOrActiveServeuse
 
@@ -161,7 +161,24 @@ class POSCommandeCreateView(APIView):
         # Renvoyer les détails complets de la commande créée via le CommandeSerializer
         # (ce serializer inclut l'objet 'facture' avec l'URL de téléchargement PDF)
         response_serializer = CommandeSerializer(commande, context={'request': request})
-        return Response(response_serializer.data, status=status.HTTP_201_CREATED)
+        response_data = dict(response_serializer.data)
+        response_data['remise_montant'] = str(commande.remise_code_promo)
+        return Response(response_data, status=status.HTTP_201_CREATED)
+
+
+class POSPromoPreviewView(APIView):
+    """Calcule les totaux d'un panier POS avec son code promotionnel, sans créer de commande."""
+    permission_classes = [IsSuperadminOrActiveServeuse]
+
+    def post(self, request, *args, **kwargs):
+        serializer = POSCommandeCreateSerializer(data=request.data, context={'request': request})
+        serializer.is_valid(raise_exception=True)
+        if not serializer.validated_data.get('code_promo'):
+            return Response(
+                {'code_promo': ['Ce champ est requis pour calculer la remise POS.']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response(calculer_totaux_pos(serializer.validated_data), status=status.HTTP_200_OK)
 
 
 class POSRapportJournalierApercuView(APIView):
@@ -508,4 +525,3 @@ class POSRapportJournalierDetailView(APIView):
 
     def post(self, request, pk, *args, **kwargs):
         return self.patch(request, pk, *args, **kwargs)
-

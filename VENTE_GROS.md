@@ -21,6 +21,10 @@ Les modifications de configuration, formats et paliers demandent un utilisateur 
 
 Les endpoints d’ajout au panier et de calcul sont publics pour permettre l’achat. Ils ne donnent accès qu’au panier anonyme de la session ou au panier du compte connecté, selon le fonctionnement existant de l’API panier.
 
+Pour consulter les produits en mode gros, le front envoie `X-Vente-Type: gros` et `vente_gros=true` sur les GET de parfums et de produits finis d’essence (ex. `GET /api/v1/shop/parfums/?vente_gros=true`). Sans l’en-tête, une requête de catalogue avec `vente_gros=true` ne retourne aucun produit. Les GET des formats d’essence en vrac et des paliers, ainsi que le calcul du prix gros, exigent également `X-Vente-Type: gros`.
+
+Pour ajouter une ligne en gros, le front envoie aussi `X-Vente-Type: gros` : l’ajout d’un parfum ou d’une huile conditionnée doit en plus contenir `"vente_gros": true`; l’ajout d’un format d’essence est toujours une vente en gros. Un ajout sans l’en-tête est refusé avec `400`. Cette valeur indique le contexte de navigation du front; elle ne remplace pas l’authentification.
+
 ## Configuration globale
 
 ### Lire les règles
@@ -58,7 +62,7 @@ Réponse `200` : l’objet de configuration complet, avec les valeurs enregistr�
 
 ### Lister les formats actifs
 
-`GET /api/v1/shop/gros/formats-essence/` — public. Filtres facultatifs : `?essence=ID` et `?actif=true`.
+`GET /api/v1/shop/gros/formats-essence/` — public avec l’en-tête `X-Vente-Type: gros`. Filtres facultatifs : `?essence=ID` et `?actif=true`.
 
 ### Créer un format
 
@@ -158,6 +162,8 @@ Les formats déjà enregistrés pour les huiles restent gérés sur `/api/v1/sho
 
 `POST /api/v1/shop/gros/calculer/` — public. Tous les champs sont requis.
 
+En-tête requis : `X-Vente-Type: gros`.
+
 ```json
 {
   "type_produit": "parfum",
@@ -196,6 +202,8 @@ Le client ajoute un parfum en gros avec l’endpoint déjà existant :
 
 `POST /api/v1/orders/panier/ajouter/parfum/`
 
+En-tête requis : `X-Vente-Type: gros`.
+
 ```json
 {"parfum_id": 12, "quantite": 10, "vente_gros": true}
 ```
@@ -204,6 +212,8 @@ Le client ajoute un parfum en gros avec l’endpoint déjà existant :
 
 `POST /api/v1/orders/panier/ajouter/produit-fini-essence/`
 
+En-tête requis : `X-Vente-Type: gros`.
+
 ```json
 {"produit_fini_essence_id": 8, "quantite": 36, "vente_gros": true}
 ```
@@ -211,6 +221,8 @@ Le client ajoute un parfum en gros avec l’endpoint déjà existant :
 Pour une essence en vrac, utiliser :
 
 `POST /api/v1/orders/panier/ajouter/format-gros-essence/`
+
+En-tête requis : `X-Vente-Type: gros`.
 
 ```json
 {"format_gros_id": 4, "quantite": 1}

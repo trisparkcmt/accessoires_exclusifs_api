@@ -1,7 +1,7 @@
 from rest_framework import serializers
 from django.db import transaction
 from django.contrib.auth import get_user_model
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 import random
 import string
 
@@ -22,6 +22,36 @@ from utilisateur.models import Client, Prestataire
 from allauth.account.models import EmailAddress
 
 User = get_user_model()
+
+
+def calculer_totaux_pos(validated_data):
+    sous_total = sum(
+        Decimal(str(line['prix_unitaire'])) * line['quantite']
+        for line in validated_data['validated_lines']
+    ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+
+    prestataire = validated_data.get('prestataire_obj')
+    promo_admin = validated_data.get('promo_admin_obj')
+    if prestataire:
+        pourcentage = prestataire.reduction_client_pourcentage
+    elif promo_admin:
+        pourcentage = promo_admin.reduction_pourcentage
+    else:
+        pourcentage = Decimal('0')
+
+    remise_montant = (sous_total * pourcentage / Decimal('100')).quantize(
+        Decimal('0.01'),
+        rounding=ROUND_HALF_UP,
+    )
+    total = sous_total - remise_montant
+    return {
+        'code_promo': (validated_data.get('code_promo') or '').strip(),
+        'sous_total': str(sous_total),
+        'remise_pourcentage': str(pourcentage),
+        'remise_montant': str(remise_montant),
+        'total': str(total),
+        'total_ttc': str(total),
+    }
 
 
 class POSCompositionLigneSerializer(serializers.Serializer):
@@ -781,4 +811,3 @@ class POSRapportJournalierClotureSerializer(serializers.Serializer):
         generer_rapport_caisse_pdf(rapport)
 
         return rapport
-

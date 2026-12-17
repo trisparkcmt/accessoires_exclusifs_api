@@ -911,9 +911,20 @@ class Commande(models.Model):
                 original = Commande.objects.get(pk=self.pk)
             except Commande.DoesNotExist:
                 pass
+
+        if original and original.statut == 'annulée' and self.statut != 'annulée':
+            raise ValidationError(
+                "Cette commande est annulée et ne peut pas être revalidée."
+            )
+        if (
+            original
+            and original.statut_paiement == 'payé'
+            and self.statut == 'annulée'
+        ):
+            raise ValidationError("Une commande déjà payée ne peut pas être annulée.")
                 
         # Passage automatique à livrée si la commande est payée
-        if self.statut_paiement == 'payé':
+        if self.statut_paiement == 'payé' and self.statut != 'annulée':
             self.statut_livraison = 'livrée'
             self.statut = 'livrée'
             from django.utils import timezone
@@ -1389,6 +1400,5 @@ class RapportJournalierCaisse(models.Model):
     def __str__(self):
         caissiere_nom = self.caissiere.get_full_name() or self.caissiere.email or self.caissiere.username
         return f"Rapport {self.date} — {caissiere_nom} ({self.recette_totale} FCFA)"
-
 
 

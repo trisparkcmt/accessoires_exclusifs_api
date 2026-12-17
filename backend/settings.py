@@ -610,6 +610,7 @@ CORS_ALLOW_HEADERS = list(default_headers) + [
     'x-dashboard-context',
     'x-context',
     'x-admin-context',
+    'x-vente-type',
     'ngrok-skip-browser-warning',
 ]
 # CORS_ALLOWED_ORIGINS = [

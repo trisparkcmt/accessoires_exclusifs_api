@@ -700,6 +700,16 @@ class ParfumAPITest(APITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(response.data['resultats']), 1)
 
+    def test_liste_gros_parfum_exige_entete_dedie(self):
+        url = '/api/v1/shop/parfums/?vente_gros=true'
+        response_sans_entete = self.client.get(url)
+        self.assertEqual(response_sans_entete.status_code, 200)
+        self.assertEqual(response_sans_entete.data['count'], 0)
+
+        response_avec_entete = self.client.get(url, HTTP_X_VENTE_TYPE='gros')
+        self.assertEqual(response_avec_entete.status_code, 200)
+        self.assertEqual(response_avec_entete.data['count'], 1)
+
     def test_parfum_inactif_invisible(self):
         response = self.client.get(f'/api/v1/shop/parfums/{self.parfum_cache.slug}/')
         self.assertEqual(response.status_code, 404)
@@ -1842,7 +1852,6 @@ class AccessoireDiffuseurVideoTests(APITestCase):
                 r_diff_det = self.client.get(f'/api/v1/shop/diffuseurs/{self.diffuseur.id}/')
                 self.assertEqual(r_diff_det.status_code, 200)
                 self.assertIn('_compressed.mp4', r_diff_det.data['video'])
-
 
 
 

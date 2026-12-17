@@ -26,6 +26,17 @@ REGRESSION_DATA_PATH = Path(__file__).resolve().parent / 'lia_regression_data.js
 MAX_PER_INTENT_REGRESSION = 0.10
 
 
+def _validate_model_training_sources(model_payload: dict) -> None:
+    conversation_samples = (model_payload.get('training_stats') or {}).get(
+        'conversation_samples_added',
+        0,
+    )
+    if conversation_samples:
+        raise ValueError(
+            "Ce modèle a été entraîné à partir de conversations clients et ne peut pas être activé."
+        )
+
+
 def _load_regression_cases() -> tuple[str, list[dict]]:
     with REGRESSION_DATA_PATH.open('r', encoding='utf-8') as stream:
         payload = json.load(stream)
@@ -143,12 +154,9 @@ def evaluate_candidate_payload(model_payload: dict) -> dict:
     }
 
 
-def prepare_model_candidate(*, data_path=None, include_conversations=True) -> LIAModelCandidate:
+def prepare_model_candidate(*, data_path=None) -> LIAModelCandidate:
     """Entraîne et conserve un candidat en base sans changer le modèle actif."""
-    built = build_model_payload(
-        data_path=data_path,
-        include_conversations=include_conversations,
-    )
+    built = build_model_payload(data_path=data_path)
     model_payload = built['model_payload']
     evaluation = evaluate_candidate_payload(model_payload)
     evaluation['training_cross_validation'] = built['evaluation']
@@ -205,6 +213,7 @@ def activate_model_candidate(candidate: LIAModelCandidate, *, reviewer, note='')
         raise PermissionError('Seul un superadmin Django actif peut activer un modèle Lia.')
     if candidate.status != 'pending' or not candidate.model_payload:
         raise ValueError('Ce candidat n’est plus en attente ou son modèle est indisponible.')
+    _validate_model_training_sources(candidate.model_payload)
     report = candidate.evaluation_report or {}
     if not report.get('passed') and not note.strip():
         raise ValueError('Le candidat présente une régression : une justification est obligatoire.')
@@ -223,6 +232,7 @@ def activate_model_candidate(candidate: LIAModelCandidate, *, reviewer, note='')
         locked = LIAModelCandidate.objects.select_for_update().get(pk=candidate.pk)
         if locked.status != 'pending' or not locked.model_payload:
             raise ValueError('Ce candidat a déjà été traité.')
+        _validate_model_training_sources(locked.model_payload)
         if active_exists:
             shutil.copy2(MODEL_PATH, backup_path)
         try:
@@ -260,6 +270,7 @@ def rollback_model_candidate(candidate: LIAModelCandidate, *, reviewer, note='')
     if backup_root not in backup.parents or not backup.is_file():
         raise ValueError('Le fichier de sauvegarde est absent ou son chemin est invalide.')
     restored = json.loads(backup.read_text(encoding='utf-8'))
+    _validate_model_training_sources(restored)
     _atomic_write_model(restored, MODEL_PATH)
 
     with transaction.atomic():
@@ -272,4 +283,3 @@ def rollback_model_candidate(candidate: LIAModelCandidate, *, reviewer, note='')
         locked.save(update_fields=['status', 'rolled_back_at', 'reviewed_by', 'review_note'])
         if locked.previous_candidate_id:
             LIAModelCandidate.objects.filter(pk=locked.previous_candidate_id).update(status='active')
-

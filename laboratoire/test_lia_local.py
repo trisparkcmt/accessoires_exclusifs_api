@@ -1299,79 +1299,15 @@ class LiaLocalAPITests(APITestCase):
             'parfum_existant',
         )
 
-    def test_collect_training_samples_filtre_erreurs_et_reliquat_correction(self):
-        from laboratoire.lia_local_model import collect_conversation_training_samples
-        from laboratoire.models import IAConversation, IAConversationMessage
+    def test_model_training_never_reads_client_conversations(self):
+        from laboratoire.lia_local_model import build_model_payload
+        from laboratoire.models import IAConversationMessage
 
-        conv = IAConversation.objects.create(client=self.user.client, session_key='sess-learn-corr')
+        with patch(
+            'laboratoire.models.IAConversationMessage.objects.order_by',
+            side_effect=AssertionError('Client conversations must not be queried for training'),
+        ) as query_conversations:
+            built = build_model_payload()
 
-        # 1. Une salutation pure ('yo') qui avait reçu à tort un flacon ne doit JAMAIS être apprise
-        IAConversationMessage.objects.create(conversation=conv, role='user', content='yo')
-        IAConversationMessage.objects.create(
-            conversation=conv,
-            role='assistant',
-            content='Création 50ml',
-            metadata={'flacon_id': self.flacon.id, 'essences_pre_faites': [{'id': self.essence.id, 'quantite_ml': 22.5}]},
-        )
-
-        # 2. Une demande mal comprise ('parfum pret toutsuite') corrigée au tour suivant
-        IAConversationMessage.objects.create(conversation=conv, role='user', content='parfum pret toutsuite')
-        IAConversationMessage.objects.create(
-            conversation=conv,
-            role='assistant',
-            content='Création sur-mesure',
-            metadata={'flacon_id': self.flacon.id, 'essences_pre_faites': [{'id': self.essence.id, 'quantite_ml': 22.5}]},
-        )
-        # Correction client qui aboutit sur parfum_existant
-        IAConversationMessage.objects.create(conversation=conv, role='user', content='non je voulais un parfum deja fait')
-        IAConversationMessage.objects.create(
-            conversation=conv,
-            role='assistant',
-            content='Voici nos parfums prêts à l emploi.',
-            metadata={'parfums_existants_recommandes': [101]},
-        )
-
-        samples = collect_conversation_training_samples()
-        # 'yo' ne doit pas figurer
-        self.assertFalse(any(txt == 'yo' for txt, _ in samples))
-        # 'parfum pret toutsuite' ne doit PAS être appris comme parfum_sur_mesure,
-        # mais ré-étiqueté en 'parfum_existant' grâce à la correction suivante
-        self.assertNotIn(('parfum pret toutsuite', 'parfum_sur_mesure'), samples)
-        self.assertIn(('parfum pret toutsuite', 'parfum_existant'), samples)
-
-        # Une plainte sans intention corrigée ne doit pas devenir un exemple d'intention.
-        conv_bad_correction = IAConversation.objects.create(
-            client=self.user.client,
-            session_key='sess-learn-bad-correction',
-        )
-        IAConversationMessage.objects.create(
-            conversation=conv_bad_correction,
-            role='user',
-            content='je cherche un parfum floral',
-        )
-        IAConversationMessage.objects.create(
-            conversation=conv_bad_correction,
-            role='assistant',
-            content='Voici une création boisée.',
-            metadata={
-                'flacon_id': self.flacon.id,
-                'essences_pre_faites': [{'id': self.essence.id, 'quantite_ml': 22.5}],
-            },
-        )
-        IAConversationMessage.objects.create(
-            conversation=conv_bad_correction,
-            role='user',
-            content='tu t es trompe',
-        )
-        IAConversationMessage.objects.create(
-            conversation=conv_bad_correction,
-            role='assistant',
-            content='Voici une autre création.',
-            metadata={
-                'flacon_id': self.flacon.id,
-                'essences_pre_faites': [{'id': self.essence.id, 'quantite_ml': 22.5}],
-            },
-        )
-
-        samples = collect_conversation_training_samples()
-        self.assertNotIn(('tu t es trompe', 'parfum_sur_mesure'), samples)
+        query_conversations.assert_not_called()
+        self.assertEqual(built['training_stats']['conversation_samples_added'], 0)

@@ -75,6 +75,7 @@ class AdminPromoTestCase(APITestCase):
         self.list_url = reverse('admin-codes-promo-list')
         self.appliquer_url = reverse('panier-appliquer-promo')
         self.pos_creer_url = reverse('pos-commandes-creer')
+        self.pos_promo_url = reverse('pos-promotions-calculer')
 
     @patch('django.core.mail.send_mail')
     def test_admin_crud_permissions(self, mock_send_mail):
@@ -308,8 +309,16 @@ class AdminPromoTestCase(APITestCase):
                 {"type": "parfum", "id": self.parfum.id, "quantite": 1}
             ]
         }
+        preview = self.client.post(self.pos_promo_url, payload_pos_success, format='json')
+        self.assertEqual(preview.status_code, status.HTTP_200_OK)
+        self.assertEqual(preview.data['sous_total'], '40000.00')
+        self.assertEqual(preview.data['remise_montant'], '6000.00')
+        self.assertEqual(preview.data['total_ttc'], '34000.00')
+
         response = self.client.post(self.pos_creer_url, payload_pos_success, format='json')
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data['sous_total'], '40000.00')
+        self.assertEqual(response.data['remise_montant'], '6000.00')
 
         commande = Commande.objects.get(numero_commande=response.data['numero_commande'])
         self.assertEqual(commande.remise_code_promo, Decimal("6000.00")) # 15% de 40000
@@ -410,4 +419,3 @@ class AdminPromoTestCase(APITestCase):
         notif_annulation = Notification.objects.filter(recipient=self.client_user2, type='commission').first()
         self.assertIsNotNone(notif_annulation)
         self.assertIn("retirée suite à l'annulation", notif_annulation.message)
-

@@ -3,8 +3,17 @@ from django.urls import reverse
 from rest_framework.test import APITestCase
 from rest_framework import status
 from decimal import Decimal
+from django.core.exceptions import ValidationError
 
-from catalogue.models import Parfum, Accessoire, ProduitFiniEssence, Essence, LotEssence, DiffuseurParfum
+from catalogue.models import (
+    Parfum,
+    Accessoire,
+    ProduitFiniEssence,
+    Essence,
+    LotEssence,
+    DiffuseurParfum,
+    FormatGrosEssence,
+)
 from orders.models import Commande, Facture
 from utilisateur.models import Client, Serveuse, Prestataire
 from allauth.account.models import EmailAddress
@@ -137,6 +146,99 @@ class POSTestCase(APITestCase):
         self.client.force_authenticate(user=self.superadmin)
         response = self.client.get(self.search_url)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def test_ajout_parfum_gros_exige_entete_de_la_page_gros(self):
+        url = reverse('panier-ajouter-parfum')
+        payload = {
+            'parfum_id': self.parfum_actif.id,
+            'quantite': 1,
+            'vente_gros': True,
+        }
+
+        response_sans_entete = self.client.post(url, payload, format='json')
+        self.assertEqual(response_sans_entete.status_code, status.HTTP_400_BAD_REQUEST)
+
+        response_avec_entete = self.client.post(
+            url,
+            payload,
+            format='json',
+            HTTP_X_VENTE_TYPE='gros',
+        )
+        self.assertEqual(response_avec_entete.status_code, status.HTTP_200_OK)
+
+        huile_url = reverse('panier-ajouter-produit-fini-essence')
+        huile_payload = {
+            'produit_fini_essence_id': self.essence_produit.id,
+            'quantite': 1,
+            'vente_gros': True,
+        }
+        self.assertEqual(
+            self.client.post(huile_url, huile_payload, format='json').status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.post(
+                huile_url,
+                huile_payload,
+                format='json',
+                HTTP_X_VENTE_TYPE='gros',
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+
+        format_gros = FormatGrosEssence.objects.create(
+            essence=self.essence_base,
+            nom='Format test',
+            volume_ml=100,
+            prix_unitaire=Decimal('3000.00'),
+        )
+        format_url = reverse('panier-ajouter-format-gros-essence')
+        format_payload = {'format_gros_id': format_gros.id, 'quantite': 1}
+        self.assertEqual(
+            self.client.post(format_url, format_payload, format='json').status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.post(
+                format_url,
+                format_payload,
+                format='json',
+                HTTP_X_VENTE_TYPE='gros',
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+
+    def test_action_annuler_change_statut_et_empeche_revalidation(self):
+        commande = Commande.objects.create(
+            numero_commande='CMD-ANNULATION-POS-1',
+            client=self.client_user.client,
+            statut='validé',
+            statut_paiement='en_attente',
+            statut_livraison='en_attente_affectation',
+            sous_total=Decimal('10000.00'),
+            total_ttc=Decimal('10000.00'),
+        )
+        self.client.force_authenticate(user=self.superadmin)
+        url = reverse('commande-detail', kwargs={'numero': commande.numero_commande})
+
+        response = self.client.patch(url, {'action': 'annuler'}, format='json')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['statut'], 'annulée')
+        commande.refresh_from_db()
+        self.assertEqual(commande.statut, 'annulée')
+
+        response_revalidation = self.client.patch(
+            url,
+            {'statut': 'validé'},
+            format='json',
+        )
+        self.assertEqual(response_revalidation.status_code, status.HTTP_400_BAD_REQUEST)
+        commande.refresh_from_db()
+        self.assertEqual(commande.statut, 'annulée')
+
+        commande.statut = 'validé'
+        with self.assertRaises(ValidationError):
+            commande.save()
 
     def test_product_search_logic(self):
         self.client.force_authenticate(user=self.serveuse_user)
