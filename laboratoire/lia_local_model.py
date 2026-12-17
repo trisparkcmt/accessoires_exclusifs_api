@@ -3537,13 +3537,28 @@ def _is_clear_topic_switch(
     history: list[dict] | None = None,
     constraints: dict | None = None,
 ) -> bool:
-    """Évite de rattacher une nouvelle demande générale à une ancienne question produit."""
+    """Détecte un changement de sujet explicite sans traiter l'inconnu comme hors-sujet."""
     if _has_current_product_signal(prompt, constraints, history):
         return False
     norm = normalize_text(prompt)
     if not norm:
         return False
     if _is_off_scope_personal_message(prompt):
+        return True
+    explicit_topic_switch_cues = (
+        'autre sujet',
+        'changeons de sujet',
+        'changer de sujet',
+        'rien a voir avec la boutique',
+        'sans rapport avec la boutique',
+        'parlons plutot de',
+        'parlons d autre chose',
+        'unrelated to the store',
+        'change the subject',
+        'different topic',
+        'something unrelated',
+    )
+    if any(cue in norm for cue in explicit_topic_switch_cues):
         return True
     is_correction = _is_user_correction_or_dissatisfaction(prompt)
     asks_standalone_why = norm.startswith(('pourquoi ', 'why ')) and '?' in prompt
@@ -3581,9 +3596,10 @@ def _is_clear_topic_switch(
     ):
         return False
 
-    # Sans signal explicite vers la boutique ni réponse reconnue à une question
-    # précédente, ne laisse pas le classifieur inventer une intention d'achat.
-    return True
+    # Une formulation inconnue peut rester liée à la boutique ou demander une
+    # réponse générale. Seuls les changements de sujet identifiés ci-dessus
+    # coupent le contexte.
+    return False
 
 
 def _select_custom_formula_for_compatibility(

@@ -713,6 +713,21 @@ class LiaLocalModelTests(TestCase):
         self.assertEqual(res_en['essences_pre_faites'], [])
         self.assertTrue(any(w in res_en['message'].lower() for w in ('chat', 'talk', 'doing well')))
 
+    def test_demande_non_reconnue_n_est_pas_rejetee_comme_hors_contexte(self):
+        from laboratoire.lia_local_model import _is_clear_topic_switch
+
+        prompt = "Peux-tu m'aider à rédiger un message pour ma sœur ?"
+        self.assertFalse(_is_clear_topic_switch(prompt))
+
+        result = recommander_local(prompt)
+        self.assertNotIn('hors du contexte', result['message'].lower())
+
+    def test_changement_de_sujet_explicite_reste_detecte(self):
+        from laboratoire.lia_local_model import _is_clear_topic_switch
+
+        self.assertTrue(_is_clear_topic_switch("J'ai faim, que puis-je manger ?"))
+        self.assertTrue(_is_clear_topic_switch("Autre sujet, aide-moi pour mes devoirs."))
+
     def test_social_small_talk_answers_the_question_naturally(self):
         for prompt in ('comment tu vas ?', 'esce tu va bien ??', 'ça va bien ?', 'how are you doing?'):
             with self.subTest(prompt=prompt):
