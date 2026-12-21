@@ -26,7 +26,16 @@ class PalierPrixGrosAdmin(admin.ModelAdmin):
 
 @admin.register(VenteGrosConfig)
 class VenteGrosConfigAdmin(admin.ModelAdmin):
-    list_display = ('minimum_parfums', 'minimum_huiles', 'minimum_essences_ml', 'autoriser_panier_mixte', 'date_modification')
+    list_display = (
+        'vente_gros_parfums_active',
+        'vente_gros_huiles_active',
+        'vente_gros_essences_active',
+        'minimum_parfums',
+        'minimum_huiles',
+        'minimum_essences_ml',
+        'autoriser_panier_mixte',
+        'date_modification',
+    )
 
     def get_queryset(self, request):
         return super().get_queryset(request).filter(pk=1)

@@ -13,6 +13,8 @@ from catalogue.models import (
     LotEssence,
     DiffuseurParfum,
     FormatGrosEssence,
+    CategorieParfum,
+    VenteGrosConfig,
 )
 from orders.models import Commande, Facture
 from utilisateur.models import Client, Serveuse, Prestataire
@@ -79,12 +81,17 @@ class POSTestCase(APITestCase):
         )
 
         # 2. Création de produits dans le catalogue
+        self.categorie_gros = CategorieParfum.objects.create(
+            nom="Categorie gros POS",
+            slug="categorie-gros-pos",
+        )
         self.parfum_actif = Parfum.objects.create(
             nom="Parfum Test Actif",
             contenance_ml=100,
             prix_unitaire=Decimal("35000.00"),
             stock_quantite=10,
             actif=True,
+            categorie=self.categorie_gros,
             reference_sku="SKU-PARF-ACTIF"
         )
         self.parfum_inactif = Parfum.objects.create(
@@ -121,6 +128,8 @@ class POSTestCase(APITestCase):
             prix=Decimal("5000.00"),
             actif=True
         )
+        self.vente_gros_config = VenteGrosConfig.get_solo()
+        self.vente_gros_config.categories_parfum_eligibles.set([self.categorie_gros])
 
         # URLs
         self.search_url = reverse('pos-produits-recherche')
@@ -207,6 +216,108 @@ class POSTestCase(APITestCase):
             ).status_code,
             status.HTTP_200_OK,
         )
+
+    def test_ajout_gros_refuse_les_familles_desactivees_et_categories_non_eligibles(self):
+        self.vente_gros_config.vente_gros_parfums_active = False
+        self.vente_gros_config.save()
+        parfum_response = self.client.post(
+            reverse('panier-ajouter-parfum'),
+            {
+                'parfum_id': self.parfum_actif.id,
+                'quantite': 1,
+                'vente_gros': True,
+            },
+            format='json',
+            HTTP_X_VENTE_TYPE='gros',
+        )
+        self.assertEqual(parfum_response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('type_produit', parfum_response.data)
+
+        self.vente_gros_config.vente_gros_parfums_active = True
+        self.vente_gros_config.categories_parfum_eligibles.clear()
+        huile_response = self.client.post(
+            reverse('panier-ajouter-produit-fini-essence'),
+            {
+                'produit_fini_essence_id': self.essence_produit.id,
+                'quantite': 1,
+                'vente_gros': True,
+            },
+            format='json',
+            HTTP_X_VENTE_TYPE='gros',
+        )
+        self.assertEqual(huile_response.status_code, status.HTTP_200_OK)
+
+        self.vente_gros_config.vente_gros_huiles_active = False
+        self.vente_gros_config.save()
+        huile_response = self.client.post(
+            reverse('panier-ajouter-produit-fini-essence'),
+            {
+                'produit_fini_essence_id': self.essence_produit.id,
+                'quantite': 1,
+                'vente_gros': True,
+            },
+            format='json',
+            HTTP_X_VENTE_TYPE='gros',
+        )
+        self.assertEqual(huile_response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('type_produit', huile_response.data)
+
+        self.vente_gros_config.vente_gros_huiles_active = True
+        parfum_response = self.client.post(
+            reverse('panier-ajouter-parfum'),
+            {
+                'parfum_id': self.parfum_actif.id,
+                'quantite': 1,
+                'vente_gros': True,
+            },
+            format='json',
+            HTTP_X_VENTE_TYPE='gros',
+        )
+        self.assertEqual(parfum_response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('produit_id', parfum_response.data)
+
+        self.vente_gros_config.vente_gros_essences_active = False
+        self.vente_gros_config.save()
+        format_gros = FormatGrosEssence.objects.create(
+            essence=self.essence_base,
+            nom='Format désactivé',
+            volume_ml=100,
+            prix_unitaire=Decimal('3000.00'),
+        )
+        format_response = self.client.post(
+            reverse('panier-ajouter-format-gros-essence'),
+            {'format_gros_id': format_gros.id, 'quantite': 1},
+            format='json',
+            HTTP_X_VENTE_TYPE='gros',
+        )
+        self.assertEqual(format_response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('type_produit', format_response.data)
+
+    def test_modification_quantite_gros_refuse_si_famille_desactivee(self):
+        response = self.client.post(
+            reverse('panier-ajouter-parfum'),
+            {
+                'parfum_id': self.parfum_actif.id,
+                'quantite': 1,
+                'vente_gros': True,
+            },
+            format='json',
+            HTTP_X_VENTE_TYPE='gros',
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        line_id = response.data['lignes_parfums'][0]['id']
+        self.vente_gros_config.vente_gros_parfums_active = False
+        self.vente_gros_config.save()
+
+        update_response = self.client.patch(
+            f'/api/v1/orders/panier/ligne/parfum/{line_id}/',
+            {'quantite': 2, 'panier_id': response.data['id']},
+            format='json',
+            HTTP_X_VENTE_TYPE='gros',
+        )
+
+        self.assertEqual(update_response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('type_produit', update_response.data)
 
     def test_action_annuler_change_statut_et_empeche_revalidation(self):
         commande = Commande.objects.create(

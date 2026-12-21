@@ -759,9 +759,25 @@ class FormatGrosEssenceSerializer(serializers.ModelSerializer):
 
 
 class VenteGrosConfigSerializer(serializers.ModelSerializer):
+    categories_parfum_eligibles = serializers.PrimaryKeyRelatedField(
+        many=True,
+        queryset=CategorieParfum.objects.all(),
+        required=False,
+    )
+
     class Meta:
         model = VenteGrosConfig
-        fields = ['minimum_parfums', 'minimum_huiles', 'minimum_essences_ml', 'autoriser_panier_mixte', 'date_modification']
+        fields = [
+            'vente_gros_parfums_active',
+            'vente_gros_huiles_active',
+            'vente_gros_essences_active',
+            'categories_parfum_eligibles',
+            'minimum_parfums',
+            'minimum_huiles',
+            'minimum_essences_ml',
+            'autoriser_panier_mixte',
+            'date_modification',
+        ]
         read_only_fields = ['date_modification']
 
 
@@ -797,6 +813,23 @@ class PalierPrixGrosSerializer(serializers.ModelSerializer):
             pk = self.instance.object_id
         produit = self._target(kind, pk)
         attrs['_produit'] = produit
+        config = VenteGrosConfig.get_solo()
+        enabled_by_kind = {
+            'parfum': config.vente_gros_parfums_active,
+            'huile': config.vente_gros_huiles_active,
+            'format_essence': config.vente_gros_essences_active,
+        }
+        if not enabled_by_kind[kind]:
+            raise serializers.ValidationError({
+                'type_produit': 'La vente en gros est désactivée pour cette famille de produits.'
+            })
+        if kind == 'parfum' and (
+            not produit.categorie_id
+            or not config.categories_parfum_eligibles.filter(pk=produit.categorie_id).exists()
+        ):
+            raise serializers.ValidationError({
+                'produit_id': 'La catégorie de ce parfum n’est pas éligible à la vente en gros.'
+            })
         prix = attrs.get('prix_unitaire', getattr(self.instance, 'prix_unitaire', None))
         quantite_min = attrs.get('quantite_min', getattr(self.instance, 'quantite_min', None))
         marge = attrs.get('marge_minimale_pct', getattr(self.instance, 'marge_minimale_pct', 20))
@@ -1568,4 +1601,3 @@ class DiffuseurParfumPublicDetailSerializer(DiffuseurParfumSerializer):
         fields = [f for f in DiffuseurParfumSerializer.Meta.fields if f not in (
             'reference_sku', 'image_supp_1', 'image_supp_2', 'image_supp_3', 'image_supp_4',
         )]
-

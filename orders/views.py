@@ -44,7 +44,11 @@ from orders.serializers import (
     CommanderCompositionDirecteSerializer,
     PasserCommandeCompositionDirecteSerializer
 )
-from catalogue.vente_gros import HEADER_VENTE_TYPE, requete_vente_gros
+from catalogue.vente_gros import (
+    HEADER_VENTE_TYPE,
+    erreur_eligibilite_vente_gros,
+    requete_vente_gros,
+)
 from utilisateur.permissions import CommandePermission, is_active_serveuse
 from rest_framework import viewsets
 from rest_framework.permissions import AllowAny, IsAuthenticated, BasePermission
@@ -117,6 +121,10 @@ class AjouterParfumView(APIView):
                 {"detail": f"Les ajouts en gros exigent l'en-tête {HEADER_VENTE_TYPE}: gros."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if vente_gros:
+            eligibility_error = erreur_eligibilite_vente_gros('parfum', parfum)
+            if eligibility_error:
+                return Response(eligibility_error, status=status.HTTP_400_BAD_REQUEST)
         from catalogue.models import prix_unitaire_avec_palier_gros
         
         with transaction.atomic():
@@ -218,6 +226,10 @@ class AjouterProduitFiniEssenceView(APIView):
                 {"detail": f"Les ajouts en gros exigent l'en-tête {HEADER_VENTE_TYPE}: gros."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if vente_gros:
+            eligibility_error = erreur_eligibilite_vente_gros('huile', produit)
+            if eligibility_error:
+                return Response(eligibility_error, status=status.HTTP_400_BAD_REQUEST)
         from catalogue.models import prix_unitaire_avec_palier_gros
         
         with transaction.atomic():
@@ -270,6 +282,9 @@ class AjouterFormatGrosEssenceView(APIView):
         panier_id = serializer.validated_data.get('panier_id')
         format_gros = serializer.validated_data['format_gros_obj']
         quantite = serializer.validated_data['quantite']
+        eligibility_error = erreur_eligibilite_vente_gros('format_essence', format_gros)
+        if eligibility_error:
+            return Response(eligibility_error, status=status.HTTP_400_BAD_REQUEST)
         from catalogue.models import prix_unitaire_avec_palier_gros
 
         with transaction.atomic():
@@ -493,7 +508,29 @@ class PanierLigneDetailView(APIView):
         model_cls, ligne = self.get_model_and_line(type_ligne, ligne_id, panier)
         if not ligne:
             return Response({"detail": f"Ligne de panier '{type_ligne}' avec ID {ligne_id} introuvable dans ce panier."}, status=status.HTTP_404_NOT_FOUND)
-            
+
+        wholesale_kind = None
+        if type_ligne == 'parfum' and ligne.vente_gros:
+            wholesale_kind = 'parfum'
+            wholesale_product = ligne.parfum
+        elif type_ligne == 'produit-fini-essence' and ligne.vente_gros:
+            wholesale_kind = 'huile'
+            wholesale_product = ligne.produit_fini_essence
+        elif type_ligne == 'format-gros-essence':
+            wholesale_kind = 'format_essence'
+            wholesale_product = ligne.format_gros
+        if wholesale_kind:
+            if not requete_vente_gros(request):
+                return Response(
+                    {"detail": f"La modification d'une ligne en gros exige l'en-tête {HEADER_VENTE_TYPE}: gros."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            eligibility_error = erreur_eligibilite_vente_gros(
+                wholesale_kind, wholesale_product
+            )
+            if eligibility_error:
+                return Response(eligibility_error, status=status.HTTP_400_BAD_REQUEST)
+
         quantite = request.data.get('quantite')
         if quantite is None:
             return Response({"quantite": "Ce champ est requis."}, status=status.HTTP_400_BAD_REQUEST)

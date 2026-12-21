@@ -252,13 +252,22 @@ class ParfumViewSet(viewsets.ModelViewSet):
         user = request.user if request else None
         if request and reponse_vente_gros(request) and not requete_vente_gros(request):
             return Parfum.objects.none()
+        if request and reponse_vente_gros(request):
+            config = VenteGrosConfig.get_solo()
+            if not config.vente_gros_parfums_active:
+                return Parfum.objects.none()
+            base_qs = Parfum.objects.filter(
+                categorie_id__in=config.categories_parfum_eligibles.values('id')
+            )
+        else:
+            base_qs = Parfum.objects.all()
 
         if is_privileged_dashboard_user(request):
             # L'admin ne voit QUE les parfums globaux (sans boutique) dans son catalogue.
             # Les parfums ajoutés par une boutique sont visibles dans les détails de la boutique.
-            return Parfum.objects.filter(boutique__isnull=True).select_related('categorie', 'boutique').prefetch_related('tags')
+            return base_qs.filter(boutique__isnull=True).select_related('categorie', 'boutique').prefetch_related('tags')
         
-        base_qs = Parfum.objects.select_related('categorie', 'boutique').prefetch_related('tags')
+        base_qs = base_qs.select_related('categorie', 'boutique').prefetch_related('tags')
         boutique = None
         if user and user.is_authenticated:
             try:
@@ -686,6 +695,8 @@ class ProduitFiniEssenceViewSet(viewsets.ModelViewSet):
         from django.db.models.functions import Coalesce
 
         if reponse_vente_gros(self.request) and not requete_vente_gros(self.request):
+            return ProduitFiniEssence.objects.none()
+        if reponse_vente_gros(self.request) and not VenteGrosConfig.get_solo().vente_gros_huiles_active:
             return ProduitFiniEssence.objects.none()
 
         if is_privileged_dashboard_user(self.request):
@@ -2111,6 +2122,8 @@ class FormatGrosEssenceViewSet(viewsets.ModelViewSet):
         qs = FormatGrosEssence.objects.select_related('essence')
         if self.request.method == 'GET' and not requete_vente_gros(self.request):
             return qs.none()
+        if not VenteGrosConfig.get_solo().vente_gros_essences_active:
+            return qs.none()
         if self.request.user.is_authenticated and (self.request.user.is_staff or is_active_serveuse(self.request.user)):
             return qs
         return qs.filter(actif=True, essence__actif=True)
@@ -2129,6 +2142,31 @@ class PalierPrixGrosViewSet(viewsets.ModelViewSet):
         )
         if self.request.method == 'GET' and not requete_vente_gros(self.request):
             return qs.none()
+        if not is_privileged:
+            config = VenteGrosConfig.get_solo()
+            enabled_models = []
+            if config.vente_gros_parfums_active:
+                enabled_models.append(Parfum)
+            if config.vente_gros_huiles_active:
+                enabled_models.append(ProduitFiniEssence)
+            if config.vente_gros_essences_active:
+                enabled_models.append(FormatGrosEssence)
+            if not enabled_models:
+                return qs.none()
+            enabled_types = [
+                ContentType.objects.get_for_model(model) for model in enabled_models
+            ]
+            allowed = models.Q(content_type__in=enabled_types)
+            if config.vente_gros_parfums_active:
+                eligible_parfums = Parfum.objects.filter(
+                    categorie_id__in=config.categories_parfum_eligibles.values('id')
+                ).values('id')
+                parfum_ct = ContentType.objects.get_for_model(Parfum)
+                allowed &= (
+                    ~models.Q(content_type=parfum_ct)
+                    | models.Q(content_type=parfum_ct, object_id__in=eligible_parfums)
+                )
+            qs = qs.filter(allowed)
         kind = self.request.query_params.get('type_produit')
         product_id = self.request.query_params.get('produit_id')
         model_by_kind = {'parfum': Parfum, 'huile': ProduitFiniEssence, 'format_essence': FormatGrosEssence}
@@ -2183,6 +2221,26 @@ class CalculerPrixGrosView(APIView):
         except (model.DoesNotExist, TypeError, ValueError):
             return Response({'produit_id': ['Produit actif introuvable.']}, status=status.HTTP_404_NOT_FOUND)
 
+        config = VenteGrosConfig.get_solo()
+        enabled_by_kind = {
+            'parfum': config.vente_gros_parfums_active,
+            'huile': config.vente_gros_huiles_active,
+            'format_essence': config.vente_gros_essences_active,
+        }
+        if not enabled_by_kind[kind]:
+            return Response(
+                {'type_produit': ['La vente en gros est désactivée pour cette famille de produits.']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if kind == 'parfum' and (
+            not produit.categorie_id
+            or not config.categories_parfum_eligibles.filter(pk=produit.categorie_id).exists()
+        ):
+            return Response(
+                {'produit_id': ['La catégorie de ce parfum n’est pas éligible à la vente en gros.']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         if kind == 'parfum':
             base_price = produit.prix_actuel
             stock = produit.stock_quantite
@@ -2207,7 +2265,6 @@ class CalculerPrixGrosView(APIView):
                 return Response({'detail': exc.detail}, status=status.HTTP_409_CONFLICT)
         total = (unit_price * quantity).quantize(Decimal('0.01'))
         reference_total = (base_price * quantity).quantize(Decimal('0.01'))
-        config = VenteGrosConfig.get_solo()
         minimum = config.minimum_parfums if kind == 'parfum' else config.minimum_huiles if kind == 'huile' else config.minimum_essences_ml
         quantity_for_minimum = quantity if kind != 'format_essence' else quantity * produit.volume_ml
         return Response({

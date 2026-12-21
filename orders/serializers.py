@@ -23,6 +23,7 @@ from orders.models import (
     CodePromoAdmin
 )
 from catalogue.models import Parfum, Accessoire, ProduitFiniEssence, FormatGrosEssence, VenteGrosConfig, prix_unitaire_avec_palier_gros
+from catalogue.vente_gros import erreur_eligibilite_vente_gros
 from laboratoire.models import ParfumPersonnalise, EssencePersonnalisee, ParfumPersonnaliseLigne
 
 # ============================================================
@@ -992,6 +993,36 @@ class PasserCommandeSerializer(serializers.Serializer):
             for line in panier.lignes_formats_gros_essence.select_related('format_gros')
         )
         has_wholesale = bool(gross_perfumes or gross_oils or gross_essence_ml)
+        eligibility_errors = []
+        wholesale_products = [
+            *(
+                ('parfum', line.parfum)
+                for line in panier.lignes_parfums.filter(vente_gros=True).select_related(
+                    'parfum__categorie'
+                )
+            ),
+            *(
+                ('huile', line.produit_fini_essence)
+                for line in panier.lignes_produit_fini_essence.filter(
+                    vente_gros=True
+                ).select_related('produit_fini_essence__essence')
+            ),
+            *(
+                ('format_essence', line.format_gros)
+                for line in panier.lignes_formats_gros_essence.select_related(
+                    'format_gros__essence'
+                )
+            ),
+        ]
+        for kind, product in wholesale_products:
+            error = erreur_eligibilite_vente_gros(kind, product)
+            if error:
+                eligibility_errors.append(
+                    f"{product} : {next(iter(error.values()))}"
+                )
+        if eligibility_errors:
+            raise serializers.ValidationError({'vente_gros': eligibility_errors})
+
         has_simple = (
             panier.lignes_parfums.filter(vente_gros=False).exists()
             or panier.lignes_produit_fini_essence.filter(vente_gros=False).exists()
@@ -1427,4 +1458,3 @@ class PasserCommandeCompositionDirecteSerializer(serializers.Serializer):
             commande.save()
 
             return commande
-

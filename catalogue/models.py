@@ -723,6 +723,14 @@ class FormatGrosEssence(models.Model):
 
 class VenteGrosConfig(models.Model):
     """Règles globales applicables aux paniers et commandes en gros."""
+    vente_gros_parfums_active = models.BooleanField(default=True)
+    vente_gros_huiles_active = models.BooleanField(default=True)
+    vente_gros_essences_active = models.BooleanField(default=True)
+    categories_parfum_eligibles = models.ManyToManyField(
+        CategorieParfum,
+        blank=True,
+        related_name='configurations_vente_gros',
+    )
     minimum_parfums = models.PositiveIntegerField(default=10)
     minimum_huiles = models.PositiveIntegerField(default=36, help_text='Nombre total de flacons, toutes tailles et essences confondues (3 douzaines = 36).')
     minimum_essences_ml = models.PositiveIntegerField(default=5000, help_text='Volume total minimal d’essences en vrac, en millilitres (5 L = 5000 ml).')

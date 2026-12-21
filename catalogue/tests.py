@@ -14,7 +14,8 @@ from .utils import get_similar_products
 
 from .models import (
     Tag, TagParfum, Parfum, Essence, Accessoire, Flacon, LotEssence, ProduitFiniEssence, Favori,
-    CategorieParfum, TypeAccessoire, TypeFlacon, Ingredient, EntrepriseInfo
+    CategorieParfum, TypeAccessoire, TypeFlacon, Ingredient, EntrepriseInfo,
+    VenteGrosConfig,
 )
 from utilisateur.models import Serveuse
 
@@ -1702,6 +1703,114 @@ class EssenceBulkImageTests(APITestCase):
                 self.assertNotEqual(resp.data['image_principale'], resp_shop.data['image_principale'])
 
 
+class WholesaleEligibilityTests(APITestCase):
+    def setUp(self):
+        self.admin = get_user_model().objects.create_superuser(
+            username='admin_vente_gros',
+            email='admin-vente-gros@example.com',
+            password='AdminPassword123!',
+            telephone='+237688000099',
+        )
+        self.client.force_authenticate(self.admin)
+        self.categorie_eligible = CategorieParfum.objects.create(
+            nom='Oriental gros',
+            slug='oriental-gros',
+        )
+        self.categorie_non_eligible = CategorieParfum.objects.create(
+            nom='Frais détail',
+            slug='frais-detail',
+        )
+        self.parfum_eligible = Parfum.objects.create(
+            nom='Parfum gros',
+            slug='parfum-gros',
+            reference_sku='SKU-GROS-001',
+            contenance_ml=50,
+            prix_unitaire=Decimal('25000'),
+            stock_quantite=20,
+            categorie=self.categorie_eligible,
+            actif=True,
+        )
+        self.parfum_non_eligible = Parfum.objects.create(
+            nom='Parfum détail',
+            slug='parfum-detail',
+            reference_sku='SKU-GROS-002',
+            contenance_ml=50,
+            prix_unitaire=Decimal('25000'),
+            stock_quantite=20,
+            categorie=self.categorie_non_eligible,
+            actif=True,
+        )
+        self.config = VenteGrosConfig.get_solo()
+        self.config.categories_parfum_eligibles.set([self.categorie_eligible])
+        self.config_url = '/api/v1/shop/gros/configuration/'
+
+    def test_configuration_gere_les_familles_et_categories_eligibles(self):
+        response = self.client.patch(
+            self.config_url,
+            {
+                'vente_gros_parfums_active': True,
+                'vente_gros_huiles_active': False,
+                'vente_gros_essences_active': True,
+                'categories_parfum_eligibles': [
+                    self.categorie_eligible.id,
+                    self.categorie_non_eligible.id,
+                ],
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.data['vente_gros_huiles_active'])
+        self.assertEqual(
+            set(response.data['categories_parfum_eligibles']),
+            {self.categorie_eligible.id, self.categorie_non_eligible.id},
+        )
+
+    def test_liste_gros_parfums_limitee_aux_categories_choisies(self):
+        response = self.client.get(
+            '/api/v1/shop/parfums/?vente_gros=true',
+            HTTP_X_VENTE_TYPE='gros',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        listed_ids = {item['id'] for item in response.data['resultats']}
+        self.assertIn(self.parfum_eligible.id, listed_ids)
+        self.assertNotIn(self.parfum_non_eligible.id, listed_ids)
+
+    def test_creation_palier_refuse_une_categorie_non_eligible(self):
+        response = self.client.post(
+            '/api/v1/shop/gros/paliers/',
+            {
+                'type_produit': 'parfum',
+                'produit_id': self.parfum_non_eligible.id,
+                'quantite_min': 10,
+                'prix_unitaire': '20000.00',
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('produit_id', response.data)
+
+    def test_calcul_refuse_une_famille_de_gros_desactivee(self):
+        self.config.vente_gros_parfums_active = False
+        self.config.save()
+
+        response = self.client.post(
+            '/api/v1/shop/gros/calculer/',
+            {
+                'type_produit': 'parfum',
+                'produit_id': self.parfum_eligible.id,
+                'quantite': 10,
+            },
+            format='json',
+            HTTP_X_VENTE_TYPE='gros',
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('type_produit', response.data)
+
+
 def creer_video_test(nom='clip.mp4', duration=2):
     """Génère une vraie petite vidéo MP4 en mémoire avec ffmpeg pour les tests."""
     import subprocess
@@ -1852,9 +1961,6 @@ class AccessoireDiffuseurVideoTests(APITestCase):
                 r_diff_det = self.client.get(f'/api/v1/shop/diffuseurs/{self.diffuseur.id}/')
                 self.assertEqual(r_diff_det.status_code, 200)
                 self.assertIn('_compressed.mp4', r_diff_det.data['video'])
-
-
-
 
 
 
