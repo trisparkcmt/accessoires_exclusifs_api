@@ -2048,15 +2048,16 @@ def _latest_custom_formula(
 
 def _is_composition_rationale_question(prompt: str) -> bool:
     norm = normalize_text(prompt)
-    return (
-        'essence' in norm
-        and '?' in prompt
-        and any(cue in norm for cue in (
-            'pourquoi tu as choisi', 'pourquoi tu as selectionne',
-            'pourquoi ces essences', 'pourquoi cette essence',
-            'why did you choose', 'why choose these essences',
-        ))
-    )
+    asks_why = any(cue in norm for cue in (
+        'pourquoi', 'motive', 'motiver', 'quest ce qui ta motive', 'quest ce qui t a motive',
+        'what made you choose', 'why did you choose', 'why choose',
+    ))
+    refers_to_proposal = any(cue in norm for cue in (
+        'propose', 'proposer', 'proposition', 'choisi', 'selectionne',
+        'essence', 'composition', 'formule', 'ce parfum', 'cette creation',
+        'ca', 'cela', 'that', 'this',
+    ))
+    return asks_why and refers_to_proposal
 
 
 def _answer_composition_rationale(
@@ -2634,6 +2635,14 @@ def _conversation_fact_recall_kind(prompt: str) -> str | None:
     )):
         return 'essence'
 
+    asks_what_composed = (
+        'de quoi' in norm
+        and any(cue in norm for cue in ('compose', 'composition', 'formule', 'fait'))
+        and any(cue in norm for cue in ('dernier', 'precedent', 'propose', 'tu ma', 'tu m as'))
+    )
+    if asks_what_composed:
+        return 'composition'
+
     asks_for_lowest_price = any(cue in norm for cue in (
         'moins cher', 'moins chere', 'moins couteux', 'moins couteuse',
         'cheapest', 'least expensive', 'lowest price',
@@ -2739,6 +2748,78 @@ def _answer_conversation_fact_recall(
             answer = "Je retrouve la création, mais pas les noms de ses essences."
         else:
             answer = "I found the formula, but not the names of its essences."
+        return _build_empty_response(answer)
+
+    if recall_kind == 'composition':
+        formula = _latest_custom_formula(history, saved_proposals)
+        if not formula:
+            answer = (
+                "Je ne retrouve pas de composition sur mesure précédente dans ce fil."
+                if lang == 'fr'
+                else "I cannot find an earlier custom formula in this conversation."
+            )
+            return _build_empty_response(answer)
+
+        _, metadata = formula
+        essence_lines = metadata.get('essences_pre_faites') or []
+        essence_ids = [
+            item.get('id') if isinstance(item, dict) else item
+            for item in essence_lines
+        ]
+        essence_ids = [item for item in essence_ids if item]
+        catalog_names = {}
+        if essence_ids:
+            from catalogue.models import Essence
+
+            catalog_names = dict(
+                Essence.objects.filter(id__in=essence_ids).values_list('id', 'nom')
+            )
+
+        components = []
+        for item in essence_lines:
+            if isinstance(item, dict):
+                essence_id = item.get('id')
+                name = item.get('nom') or item.get('name') or catalog_names.get(essence_id)
+                quantity = item.get('quantite_ml')
+            else:
+                essence_id = item
+                name = catalog_names.get(essence_id)
+                quantity = None
+            if name:
+                component = str(name)
+                if quantity not in (None, ''):
+                    component += f" ({quantity} ml)"
+                components.append(component)
+
+        bottle_volume = metadata.get('quantite_demandee_ml')
+        if not bottle_volume and metadata.get('flacon_id'):
+            from catalogue.models import Flacon
+
+            bottle_volume = (
+                Flacon.objects.filter(id=metadata['flacon_id'])
+                .values_list('contenance_ml', flat=True)
+                .first()
+            )
+        if components:
+            if bottle_volume:
+                answer = (
+                    f"Le dernier parfum sur mesure que je t’ai composé était un flacon de "
+                    f"{bottle_volume} ml avec {', '.join(components)}."
+                    if lang == 'fr'
+                    else f"The last custom perfume I composed for you was a {bottle_volume} ml bottle with {', '.join(components)}."
+                )
+            else:
+                answer = (
+                    f"Le dernier parfum sur mesure que je t’ai composé contenait : {', '.join(components)}."
+                    if lang == 'fr'
+                    else f"The last custom perfume I composed contained: {', '.join(components)}."
+                )
+        else:
+            answer = (
+                "Je retrouve la proposition, mais pas le détail de ses ingrédients."
+                if lang == 'fr'
+                else "I found the proposal, but not its ingredient details."
+            )
         return _build_empty_response(answer)
 
     if latest_proposal and latest_proposal[1] == 'parfum_existant':

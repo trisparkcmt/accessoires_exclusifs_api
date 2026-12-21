@@ -1518,6 +1518,7 @@ def demander_recommandation_ia(
         _conversation_fact_recall_kind,
         _detect_proposal_recall,
         _explicit_product_intent,
+        _is_composition_rationale_question,
         _is_composition_blend_request,
         _is_social_wellbeing_answer,
         _is_social_wellbeing_question,
@@ -1554,6 +1555,7 @@ def demander_recommandation_ia(
         )
         or bool(saved_proposals and _detect_proposal_recall(prompt_utilisateur))
         or bool(saved_proposals and _conversation_fact_recall_kind(prompt_utilisateur))
+        or bool(saved_proposals and _is_composition_rationale_question(prompt_utilisateur))
     )
     if saved_proposals:
         if force_local_proposal_recall:

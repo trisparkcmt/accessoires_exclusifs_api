@@ -280,6 +280,31 @@ class LiaLocalModelTests(TestCase):
         self.assertIn('Oud Royal Boisé', response['message'])
         self.assertEqual(response['essences_pre_faites'], [])
 
+    def test_recalls_last_custom_formula_from_natural_composition_question(self):
+        response = recommander_local(
+            'De quoi était composer le dernier parfums tu ma composer ??',
+            saved_proposals=[{
+                'role': 'assistant',
+                'content': 'Voici une création sur mesure.',
+                'metadata': {
+                    '_lia_saved_proposal': {
+                        'flacon_id': self.flacon_50.id,
+                        'quantite_demandee_ml': 50,
+                        'essences_pre_faites': [
+                            {'id': self.essence_oud.id, 'quantite_ml': 13.5},
+                            {'id': self.essence_frais.id, 'quantite_ml': 9},
+                        ],
+                    },
+                },
+            }],
+        )
+
+        self.assertIn('50 ml', response['message'])
+        self.assertIn('Oud Royal Boisé (13.5 ml)', response['message'])
+        self.assertIn('Agrumes Menthe Frais (9 ml)', response['message'])
+        self.assertEqual(response['flacon_id'], 0)
+        self.assertEqual(response['essences_pre_faites'], [])
+
     def test_finds_cheapest_perfume_in_previous_saved_selection(self):
         response = recommander_local(
             'Parmi ceux-là, lequel était le moins cher ?',
@@ -909,6 +934,38 @@ class LiaLocalModelTests(TestCase):
         self.assertNotIn('répondre à ta demande pour ta demande', result['message'].lower())
         self.assertEqual(result['flacon_id'], 0)
 
+    def test_why_did_you_suggest_that_answers_from_saved_formula(self):
+        history = [
+            {'role': 'user', 'content': 'Je veux un parfum boisé et frais en 50 ml.'},
+            {
+                'role': 'assistant',
+                'content': 'Je vous ai composé une création avec Oud Royal Boisé et Agrumes Menthe Frais.',
+                'metadata': {
+                    '_lia_request_prompt': 'Je veux un parfum boisé et frais en 50 ml.',
+                    '_lia_saved_proposal': {
+                        'flacon_id': self.flacon_50.id,
+                        'quantite_demandee_ml': 50,
+                        'essences_pre_faites': [
+                            {'id': self.essence_oud.id, 'quantite_ml': 13.5},
+                            {'id': self.essence_frais.id, 'quantite_ml': 9},
+                        ],
+                    },
+                },
+            },
+        ]
+        for prompt in (
+            'Pourquoi tu ma proposer ca ??',
+            'non jaime bien uais quese que ta motiver a me proposer ca ??',
+        ):
+            with self.subTest(prompt=prompt):
+                result = recommander_local(prompt, history=history)
+
+                self.assertIn('Oud Royal Boisé', result['message'])
+                self.assertIn('Agrumes Menthe Frais', result['message'])
+                self.assertIn('boisé et frais', result['message'].lower())
+                self.assertNotIn('tu cherchais un parfum sur mesure', result['message'].lower())
+                self.assertEqual(result['flacon_id'], 0)
+
     def test_compatibility_question_about_previous_formula_does_not_make_new_proposal(self):
         history = [
             {'role': 'user', 'content': 'Je veux un parfum boisé et frais.'},
@@ -1265,6 +1322,63 @@ class LiaLocalAPITests(APITestCase):
         self.assertIn('Parfum API Économique', cheapest_response.data['message'])
         self.assertIn('8 000 FCFA', cheapest_response.data['message'])
         self.assertEqual(cheapest_response.data['parfums_existants'], [])
+
+    def test_api_recalls_custom_formula_for_rationale_and_composition_followups(self):
+        from laboratoire.models import IAConversation, IAConversationMessage
+
+        session = self.client.session
+        session['lia_conversation_key'] = 'lia-formula-recall-api'
+        session.save()
+        conversation = IAConversation.objects.create(
+            session_key='lia-formula-recall-api',
+        )
+        IAConversationMessage.objects.create(
+            conversation=conversation,
+            role='user',
+            content='Je veux un parfum boisé et frais en 50 ml.',
+        )
+        IAConversationMessage.objects.create(
+            conversation=conversation,
+            role='assistant',
+            content='Voici la création sur mesure.',
+            metadata={
+                '_lia_request_prompt': 'Je veux un parfum boisé et frais en 50 ml.',
+                '_lia_saved_proposal': {
+                    'flacon_id': self.flacon.id,
+                    'quantite_demandee_ml': 50,
+                    'essences_pre_faites': [
+                        {'id': self.essence.id, 'nom': self.essence.nom, 'quantite_ml': 13.5},
+                    ],
+                },
+            },
+        )
+
+        with (
+            patch(
+                'laboratoire.views.demander_recommandation_ia',
+                side_effect=lambda prompt, **kwargs: recommander_local(prompt, **kwargs),
+            ),
+            patch('laboratoire.views.generer_resume_conversation', return_value='Résumé'),
+            patch('threading.Thread.start', return_value=None),
+        ):
+            rationale_response = self.client.post(
+                '/api/v1/lab/ia-recommandation/',
+                {'prompt': 'Pourquoi tu ma proposer ca ??'},
+                format='json',
+            )
+            composition_response = self.client.post(
+                '/api/v1/lab/ia-recommandation/',
+                {'prompt': 'De quoi était composer le dernier parfums tu ma composer ??'},
+                format='json',
+            )
+
+        self.assertEqual(rationale_response.status_code, status.HTTP_200_OK)
+        self.assertIn(self.essence.nom, rationale_response.data['message'])
+        self.assertNotIn('tu cherchais un parfum sur mesure', rationale_response.data['message'].lower())
+        self.assertEqual(composition_response.status_code, status.HTTP_200_OK)
+        self.assertIn(self.essence.nom, composition_response.data['message'])
+        self.assertIn('50 ml', composition_response.data['message'])
+        self.assertEqual(composition_response.data['essences_pre_faites'], [])
 
     def test_api_sends_summary_and_recent_turns_and_refreshes_conversation(self):
         from laboratoire.models import IAConversation, IAConversationMessage, IAConversationSummary
