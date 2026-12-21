@@ -215,6 +215,106 @@ class LiaLocalModelTests(TestCase):
         self.assertNotIn('error', provider_response)
         self.assertEqual(provider_response['flacon_id'], self.flacon_30.id)
 
+    def test_recalls_budget_from_saved_proposal_instead_of_recommending_again(self):
+        response = recommander_local(
+            "Tu te rappelles quel budget je t'avais donné ?",
+            history=[{'role': 'user', 'content': 'Je cherche un parfum boisé.'}],
+            saved_proposals=[{
+                'role': 'assistant',
+                'content': 'Voici une création sur mesure.',
+                'metadata': {
+                    '_lia_request_prompt': 'Je cherche un parfum boisé avec un budget de 20 000 FCFA.',
+                    '_lia_saved_proposal': {
+                        'flacon_id': self.flacon_50.id,
+                        'budget_max_fcfa': 20000,
+                        'essences_pre_faites': [{'id': self.essence_oud.id, 'quantite_ml': 22.5}],
+                    },
+                },
+            }],
+        )
+
+        self.assertIn('20 000 FCFA', response['message'])
+        self.assertEqual(response['essences_pre_faites'], [])
+
+    def test_budget_recall_routes_through_local_provider_even_when_gemini_is_default(self):
+        saved_proposals = [{
+            'role': 'assistant',
+            'content': 'Voici une création sur mesure.',
+            'metadata': {
+                '_lia_request_prompt': 'Je veux un parfum avec un budget de 20 000 FCFA.',
+                '_lia_saved_proposal': {
+                    'flacon_id': self.flacon_50.id,
+                    'budget_max_fcfa': 20000,
+                    'essences_pre_faites': [{'id': self.essence_oud.id, 'quantite_ml': 22.5}],
+                },
+            },
+        }]
+
+        with patch.dict('os.environ', {
+            'LLM_PROVIDER': 'gemini',
+            'GEMINI_API_KEY': 'not-used-for-local-fact-recall',
+        }):
+            response = demander_recommandation_ia(
+                "Tu te rappelles quel budget je t'avais donné ?",
+                saved_proposals=saved_proposals,
+            )
+
+        self.assertIn('20 000 FCFA', response['message'])
+        self.assertEqual(response['essences_pre_faites'], [])
+
+    def test_recalls_essence_from_previous_custom_formula(self):
+        response = recommander_local(
+            "Quelle essence tu avais choisie pour moi ?",
+            saved_proposals=[{
+                'role': 'assistant',
+                'content': 'Voici une création sur mesure.',
+                'metadata': {
+                    '_lia_saved_proposal': {
+                        'flacon_id': self.flacon_50.id,
+                        'essences_pre_faites': [{'id': self.essence_oud.id, 'quantite_ml': 22.5}],
+                    },
+                },
+            }],
+        )
+
+        self.assertIn('Oud Royal Boisé', response['message'])
+        self.assertEqual(response['essences_pre_faites'], [])
+
+    def test_finds_cheapest_perfume_in_previous_saved_selection(self):
+        response = recommander_local(
+            'Parmi ceux-là, lequel était le moins cher ?',
+            saved_proposals=[{
+                'role': 'assistant',
+                'content': 'Voici les parfums proposés.',
+                'metadata': {
+                    '_lia_saved_proposal': {
+                        'parfums_existants_recommandes': [
+                            self.parfum_sauvage.id,
+                            self.parfum_rose.id,
+                        ],
+                        'snapshot': {
+                            'parfums_existants': [
+                                {
+                                    'id': self.parfum_sauvage.id,
+                                    'nom': self.parfum_sauvage.nom,
+                                    'prix_actuel': '12000.00',
+                                },
+                                {
+                                    'id': self.parfum_rose.id,
+                                    'nom': self.parfum_rose.nom,
+                                    'prix_actuel': '9000.00',
+                                },
+                            ],
+                        },
+                    },
+                },
+            }],
+        )
+
+        self.assertIn('Rose Douceur', response['message'])
+        self.assertIn('9 000 FCFA', response['message'])
+        self.assertEqual(response['parfums_existants_recommandes'], [])
+
     def test_disliking_proposal_acknowledges_saved_items_instead_of_claiming_missing_stock(self):
         prompt = "Je n'aime pas ce que tu m'as proposé"
         saved_proposals = [
@@ -631,6 +731,13 @@ class LiaLocalModelTests(TestCase):
         self.assertEqual(res['essences_pre_faites'], [])
         self.assertIn(self.parfum_sauvage.id, res['parfums_existants_recommandes'])
 
+    def test_ready_to_wear_phrase_selects_existing_perfumes(self):
+        response = recommander_local('Je cherche un parfum prêt à porter boisé')
+
+        self.assertEqual(response['flacon_id'], 0)
+        self.assertEqual(response['essences_pre_faites'], [])
+        self.assertIn(self.parfum_sauvage.id, response['parfums_existants_recommandes'])
+
     def test_explicit_accessoire_and_diffuseur(self):
         res_acc = recommander_local("Montre-moi un vaporisateur de poche accessoire")
         self.assertEqual(res_acc['flacon_id'], 0)
@@ -739,6 +846,204 @@ class LiaLocalModelTests(TestCase):
                 else:
                     self.assertIn('bien', result['message'].lower())
                     self.assertIn('Greg', result['message'])
+
+    def test_social_followup_answers_wellbeing_and_activity_question(self):
+        history = [
+            {'role': 'user', 'content': 'Bonjour Lia, comment tu vas ?'},
+            {'role': 'assistant', 'content': 'Ça va très bien, merci de demander ! Et toi, comment ça va ?'},
+        ]
+        result = recommander_local(
+            'Ça va bien aussi, merci. Tu fais quoi aujourd’hui ?',
+            history=history,
+        )
+
+        self.assertIn('ravie que tu ailles bien', result['message'].lower())
+        self.assertIn('aujourd’hui', result['message'].lower())
+        self.assertNotIn('comment ça va', result['message'].lower())
+        self.assertEqual(result['flacon_id'], 0)
+        self.assertEqual(result['parfums_existants_recommandes'], [])
+
+    def test_is_available_and_chat_request_gets_a_direct_answer(self):
+        result = recommander_local('Je voulais juste discuter un peu, tu es là ?')
+
+        self.assertIn('oui, je suis là', result['message'].lower())
+        self.assertIn('discuter', result['message'].lower())
+        self.assertEqual(result['flacon_id'], 0)
+
+    def test_available_perfume_question_returns_catalogue_perfume_not_custom_formula(self):
+        result = recommander_local('Quels parfums boisés avez-vous ?')
+
+        self.assertEqual(result['flacon_id'], 0)
+        self.assertEqual(result['essences_pre_faites'], [])
+        self.assertTrue(result['parfums_existants_recommandes'])
+        self.assertEqual(result['accessoires'], [])
+        self.assertEqual(result['diffuseurs'], [])
+
+    def test_composition_rationale_answers_from_saved_formula_and_original_request(self):
+        history = [
+            {'role': 'user', 'content': 'Je veux un parfum boisé et frais en 50 ml.'},
+            {
+                'role': 'assistant',
+                'content': 'Je vous ai composé une création avec Oud Royal Boisé et Agrumes Menthe Frais.',
+                'metadata': {
+                    '_lia_request_prompt': 'Je veux un parfum boisé et frais en 50 ml.',
+                    '_lia_saved_proposal': {
+                        'flacon_id': self.flacon_50.id,
+                        'quantite_demandee_ml': 50,
+                        'essences_pre_faites': [
+                            {'id': self.essence_oud.id, 'quantite_ml': 13.5},
+                            {'id': self.essence_frais.id, 'quantite_ml': 9},
+                        ],
+                    },
+                },
+            },
+        ]
+        result = recommander_local(
+            'Pourquoi tu as choisi ces essences ?',
+            history=history,
+        )
+
+        self.assertIn('boisé et frais', result['message'].lower())
+        self.assertIn('Oud Royal Boisé', result['message'])
+        self.assertIn('Agrumes Menthe Frais', result['message'])
+        self.assertNotIn('répondre à ta demande pour ta demande', result['message'].lower())
+        self.assertEqual(result['flacon_id'], 0)
+
+    def test_compatibility_question_about_previous_formula_does_not_make_new_proposal(self):
+        history = [
+            {'role': 'user', 'content': 'Je veux un parfum boisé et frais.'},
+            {
+                'role': 'assistant',
+                'content': 'Je vous ai composé une création avec Oud Royal Boisé et Agrumes Menthe Frais.',
+                'metadata': {
+                    '_lia_saved_proposal': {
+                        'flacon_id': self.flacon_50.id,
+                        'quantite_demandee_ml': 50,
+                        'essences_pre_faites': [
+                            {'id': self.essence_oud.id, 'quantite_ml': 13.5},
+                            {'id': self.essence_frais.id, 'quantite_ml': 9},
+                        ],
+                    },
+                },
+            },
+        ]
+        result = recommander_local(
+            'Est-ce que les deux essences que tu as mélangées vont bien ensemble ?',
+            history=history,
+        )
+
+        self.assertIn('Oud Royal Boisé', result['message'])
+        self.assertIn('Agrumes Menthe Frais', result['message'])
+        self.assertEqual(result['flacon_id'], 0)
+        self.assertEqual(result['essences_pre_faites'], [])
+
+    def test_intensity_concern_evaluates_saved_formula_instead_of_replacing_it(self):
+        history = [
+            {
+                'role': 'assistant',
+                'content': 'Je vous ai composé une création avec Oud Royal Boisé et Agrumes Menthe Frais.',
+                'metadata': {
+                    '_lia_saved_proposal': {
+                        'flacon_id': self.flacon_50.id,
+                        'quantite_demandee_ml': 50,
+                        'essences_pre_faites': [
+                            {'id': self.essence_oud.id, 'quantite_ml': 13.5},
+                            {'id': self.essence_frais.id, 'quantite_ml': 9},
+                        ],
+                    },
+                },
+            },
+        ]
+        result = recommander_local(
+            'Je ne suis pas convaincu, ça risque de sentir trop fort ?',
+            history=history,
+        )
+
+        self.assertIn('intensité', result['message'].lower())
+        self.assertIn('ne vais donc pas te garantir', result['message'].lower())
+        self.assertEqual(result['flacon_id'], 0)
+
+    def test_first_ready_made_perfume_review_uses_the_previous_recommendation(self):
+        history = [
+            {
+                'role': 'assistant',
+                'content': f'Voici nos parfums prêts à l’emploi : {self.parfum_sauvage.nom}, {self.parfum_rose.nom}.',
+                'metadata': {
+                    '_lia_saved_proposal': {
+                        'parfums_existants_recommandes': [
+                            self.parfum_sauvage.id,
+                            self.parfum_rose.id,
+                        ],
+                        'snapshot': {
+                            'parfums_existants': [
+                                {'id': self.parfum_sauvage.id, 'nom': self.parfum_sauvage.nom},
+                                {'id': self.parfum_rose.id, 'nom': self.parfum_rose.nom},
+                            ],
+                        },
+                    },
+                },
+            },
+        ]
+        result = recommander_local(
+            'Quel est ton avis sur le premier parfum ? Est-ce qu’il tient longtemps ?',
+            history=history,
+        )
+
+        self.assertIn(self.parfum_sauvage.nom, result['message'])
+        self.assertNotIn(self.parfum_rose.nom, result['message'])
+        self.assertIn('ne précise pas sa tenue réelle', result['message'])
+        self.assertEqual(result['parfums_existants_recommandes'], [])
+
+        followup = recommander_local(
+            'Je trouve que tu le présentes comme boisé, mais il est plutôt frais, non ?',
+            history=history + [{'role': 'assistant', 'content': result['message']}],
+        )
+        self.assertIn(self.parfum_sauvage.nom, followup['message'])
+        self.assertNotIn(self.parfum_rose.nom, followup['message'])
+
+    def test_perfume_profile_correction_checks_previous_catalogue_item(self):
+        history = [
+            {
+                'role': 'assistant',
+                'content': f'Voici le parfum {self.parfum_sauvage.nom}.',
+                'metadata': {
+                    '_lia_saved_proposal': {
+                        'parfums_existants_recommandes': [self.parfum_sauvage.id],
+                        'snapshot': {
+                            'parfums_existants': [
+                                {'id': self.parfum_sauvage.id, 'nom': self.parfum_sauvage.nom},
+                            ],
+                        },
+                    },
+                },
+            },
+        ]
+        result = recommander_local(
+            'Je trouve que tu le présentes comme boisé, mais il est plutôt frais, non ?',
+            history=history,
+        )
+
+        self.assertIn(self.parfum_sauvage.nom, result['message'])
+        self.assertIn('notes boisées et fraîches', result['message'].lower())
+        self.assertEqual(result['flacon_id'], 0)
+
+    def test_unavailable_requested_bottle_size_is_explained(self):
+        Flacon.objects.filter(id__in=[self.flacon_30.id, self.flacon_50.id, self.flacon_100.id]).update(actif=False)
+        Flacon.objects.create(
+            nom='Flacon Prestige 75ml',
+            reference_sku='FL-LOCAL-75',
+            contenance_ml=75,
+            prix_unitaire=Decimal('6000.00'),
+            stock_quantite=10,
+            actif=True,
+        )
+
+        result = recommander_local('Je veux un parfum boisé sur mesure en 50 ml')
+
+        self.assertEqual(result['quantite_demandee_ml'], 50)
+        self.assertEqual(result['flacon_id'], Flacon.objects.get(reference_sku='FL-LOCAL-75').id)
+        self.assertIn('format demandé de 50 ml', result['message'].lower())
+        self.assertIn('75 ml', result['message'])
 
     def test_composition_question_explains_single_essence_instead_of_reviewing_product(self):
         history = [
@@ -871,6 +1176,95 @@ class LiaLocalAPITests(APITestCase):
             actif=True,
         )
         LotEssence.objects.create(essence=self.essence, stock_ml=Decimal('100.00'), actif=True)
+
+    def test_api_answers_cheapest_from_an_archived_selection_without_recommending_again(self):
+        from laboratoire.models import IAConversation, IAConversationMessage
+
+        cheaper = Parfum.objects.create(
+            nom='Parfum API Économique',
+            reference_sku='PAR-API-CHEAP',
+            contenance_ml=50,
+            prix_unitaire=Decimal('8000.00'),
+            stock_quantite=5,
+            actif=True,
+        )
+        costlier = Parfum.objects.create(
+            nom='Parfum API Premium',
+            reference_sku='PAR-API-EXPENSIVE',
+            contenance_ml=50,
+            prix_unitaire=Decimal('15000.00'),
+            stock_quantite=5,
+            actif=True,
+        )
+        session = self.client.session
+        session['lia_conversation_key'] = 'lia-cheapest-recall-api'
+        session.save()
+        conversation = IAConversation.objects.create(
+            session_key='lia-cheapest-recall-api',
+        )
+        IAConversationMessage.objects.create(
+            conversation=conversation,
+            role='assistant',
+            content='Voici la création sur mesure.',
+            metadata={
+                '_lia_request_prompt': 'Je veux un parfum avec un budget de 20 000 FCFA.',
+                '_lia_saved_proposal': {
+                    'flacon_id': self.flacon.id,
+                    'budget_max_fcfa': 20000,
+                    'essences_pre_faites': [{'id': self.essence.id, 'quantite_ml': 22.5}],
+                },
+            },
+        )
+        IAConversationMessage.objects.create(
+            conversation=conversation,
+            role='assistant',
+            content='Voici les deux parfums proposés.',
+            metadata={
+                '_lia_saved_proposal': {
+                    'budget_max_fcfa': 20000,
+                    'parfums_existants_recommandes': [cheaper.id, costlier.id],
+                    'snapshot': {
+                        'parfums_existants': [
+                            {'id': cheaper.id, 'nom': cheaper.nom, 'prix_actuel': '8000.00'},
+                            {'id': costlier.id, 'nom': costlier.nom, 'prix_actuel': '15000.00'},
+                        ],
+                    },
+                },
+            },
+        )
+
+        with (
+            patch(
+                'laboratoire.views.demander_recommandation_ia',
+                side_effect=lambda prompt, **kwargs: recommander_local(prompt, **kwargs),
+            ),
+            patch('laboratoire.views.generer_resume_conversation', return_value='Résumé'),
+            patch('threading.Thread.start', return_value=None),
+        ):
+            budget_response = self.client.post(
+                '/api/v1/lab/ia-recommandation/',
+                {'prompt': "Tu te rappelles quel budget je t'avais donné ?"},
+                format='json',
+            )
+            essence_response = self.client.post(
+                '/api/v1/lab/ia-recommandation/',
+                {'prompt': 'Quelle essence tu avais choisie pour moi ?'},
+                format='json',
+            )
+            cheapest_response = self.client.post(
+                '/api/v1/lab/ia-recommandation/',
+                {'prompt': 'Parmi ceux-là, lequel était le moins cher ?'},
+                format='json',
+            )
+
+        self.assertEqual(budget_response.status_code, status.HTTP_200_OK)
+        self.assertIn('20 000 FCFA', budget_response.data['message'])
+        self.assertEqual(essence_response.status_code, status.HTTP_200_OK)
+        self.assertIn('Jasmin Étoilé', essence_response.data['message'])
+        self.assertEqual(cheapest_response.status_code, status.HTTP_200_OK)
+        self.assertIn('Parfum API Économique', cheapest_response.data['message'])
+        self.assertIn('8 000 FCFA', cheapest_response.data['message'])
+        self.assertEqual(cheapest_response.data['parfums_existants'], [])
 
     def test_api_sends_summary_and_recent_turns_and_refreshes_conversation(self):
         from laboratoire.models import IAConversation, IAConversationMessage, IAConversationSummary

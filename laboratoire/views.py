@@ -267,14 +267,20 @@ def ia_recommandation(request):
         user_msg.save(update_fields=['metadata'])
     saved_proposals = []
     from laboratoire.lia_local_model import (
+        _conversation_fact_recall_kind,
         _detect_proposal_recall,
         _explicitly_rejected_product_categories,
+        _is_composition_rationale_question,
         _is_olfactory_compatibility_question,
         _is_unrequested_proposal_correction,
+        _references_previous_perfume,
         _is_proposal_feedback,
     )
     if (
-        _is_proposal_feedback(prompt, history=history)
+        _conversation_fact_recall_kind(prompt)
+        or _is_proposal_feedback(prompt, history=history)
+        or _is_composition_rationale_question(prompt)
+        or _references_previous_perfume(prompt)
         or _is_unrequested_proposal_correction(prompt)
         or _explicitly_rejected_product_categories(prompt)
         or _detect_proposal_recall(prompt)

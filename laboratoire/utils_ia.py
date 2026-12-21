@@ -1515,6 +1515,7 @@ def demander_recommandation_ia(
         conversation_state=conversation_state,
     )
     from laboratoire.lia_local_model import (
+        _conversation_fact_recall_kind,
         _detect_proposal_recall,
         _explicit_product_intent,
         _is_composition_blend_request,
@@ -1552,6 +1553,7 @@ def demander_recommandation_ia(
             saved_proposals=saved_proposals,
         )
         or bool(saved_proposals and _detect_proposal_recall(prompt_utilisateur))
+        or bool(saved_proposals and _conversation_fact_recall_kind(prompt_utilisateur))
     )
     if saved_proposals:
         if force_local_proposal_recall:
