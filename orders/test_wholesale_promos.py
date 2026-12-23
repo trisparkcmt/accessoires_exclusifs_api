@@ -1,6 +1,7 @@
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
+from django.contrib.contenttypes.models import ContentType
 from django.urls import reverse
 from rest_framework.test import APITestCase
 
@@ -8,7 +9,9 @@ from catalogue.models import (
     CategorieParfum,
     Essence,
     FormatGrosEssence,
+    PalierPrixGros,
     Parfum,
+    ProduitFiniEssence,
     VenteGrosConfig,
 )
 from orders.models import (
@@ -16,6 +19,7 @@ from orders.models import (
     Panier,
     PanierLigneFormatGrosEssence,
     PanierLigneParfum,
+    PanierLigneProduitFiniEssence,
 )
 
 
@@ -119,6 +123,128 @@ class CodePromoVenteGrosTests(APITestCase):
         self.assertEqual(apply_response.data['remise_montant'], '5000.00')
         self.assertEqual(apply_response.data['total'], '115000.00')
 
+    def test_code_promo_utilise_prix_catalogue_sans_palier_gros(self):
+        PalierPrixGros.objects.create(
+            content_type=ContentType.objects.get_for_model(Parfum),
+            object_id=self.parfum.id,
+            quantite_min=10,
+            prix_unitaire=Decimal('8000.00'),
+        )
+        essence_huile = Essence.objects.create(
+            marque='Maison',
+            nom='Huile code promo',
+            code_reference='ESS-PROMO-HUILE',
+            prix_par_ml=Decimal('10.00'),
+            actif=True,
+        )
+        huile = ProduitFiniEssence.objects.create(
+            essence=essence_huile,
+            taille_ml=30,
+            prix=Decimal('5000.00'),
+            actif=True,
+        )
+        PalierPrixGros.objects.create(
+            content_type=ContentType.objects.get_for_model(ProduitFiniEssence),
+            object_id=huile.id,
+            quantite_min=2,
+            prix_unitaire=Decimal('4000.00'),
+        )
+        PanierLigneProduitFiniEssence.objects.create(
+            panier=self.panier,
+            produit_fini_essence=huile,
+            quantite=2,
+            vente_gros=True,
+            prix_unitaire_snapshot=Decimal('4000.00'),
+            sous_total=Decimal('8000.00'),
+        )
+        config = VenteGrosConfig.get_solo()
+        config.minimum_huiles = 2
+        config.save()
+        promo_response = self.creer_code(
+            code='GROS-PRIX-CATALOGUE',
+            montant_global='5000.00',
+            min_huiles=2,
+            max_huiles=2,
+        )
+        self.assertEqual(promo_response.status_code, 201, promo_response.data)
+
+        self.client.force_authenticate(self.client_user)
+        apply_response = self.client.post(
+            self.apply_url,
+            {'code_promo': promo_response.data['code'], 'panier_id': self.panier.id},
+            format='json',
+        )
+
+        self.assertEqual(apply_response.status_code, 200, apply_response.data)
+        self.assertEqual(
+            apply_response.data['lignes_parfums'][0]['prix_unitaire_snapshot'],
+            '10000.00',
+        )
+        self.assertEqual(
+            apply_response.data['lignes_produit_fini_essence'][0]['prix_unitaire_snapshot'],
+            '5000.00',
+        )
+        self.assertEqual(apply_response.data['sous_total'], '130000.00')
+        self.assertEqual(apply_response.data['total'], '125000.00')
+        self.assertEqual(
+            apply_response.data['mode_tarification_vente_gros'],
+            'code_promo_prix_reference',
+        )
+        self.assertIn('paliers de gros ne sont pas cumulés', apply_response.data['message_tarification_vente_gros'])
+
+        checkout_response = self.client.post(
+            self.checkout_url,
+            {
+                'panier_id': self.panier.id,
+                'livraison_nom_complet': 'Client Test',
+                'livraison_telephone': self.client_user.telephone,
+            },
+            format='json',
+        )
+
+        self.assertEqual(checkout_response.status_code, 201, checkout_response.data)
+        self.assertEqual(
+            checkout_response.data['lignes_parfums'][0]['prix_unitaire_snapshot'],
+            '10000.00',
+        )
+        self.assertEqual(
+            checkout_response.data['lignes_produit_fini_essence'][0]['prix_unitaire_snapshot'],
+            '5000.00',
+        )
+
+    def test_retrait_code_promo_retablit_les_paliers_gros(self):
+        PalierPrixGros.objects.create(
+            content_type=ContentType.objects.get_for_model(Parfum),
+            object_id=self.parfum.id,
+            quantite_min=10,
+            prix_unitaire=Decimal('8000.00'),
+        )
+        promo_response = self.creer_code(
+            code='GROS-RETOUR-PALIER',
+            montant_global='1000.00',
+        )
+        self.assertEqual(promo_response.status_code, 201, promo_response.data)
+        self.client.force_authenticate(self.client_user)
+        self.client.post(
+            self.apply_url,
+            {'code_promo': promo_response.data['code'], 'panier_id': self.panier.id},
+            format='json',
+        )
+
+        remove_response = self.client.post(
+            reverse('panier-retirer-promo'),
+            {'panier_id': self.panier.id},
+            format='json',
+        )
+
+        self.assertEqual(remove_response.status_code, 200, remove_response.data)
+        self.assertEqual(
+            remove_response.data['lignes_parfums'][0]['prix_unitaire_snapshot'],
+            '8000.00',
+        )
+        self.assertEqual(remove_response.data['total'], '96000.00')
+        self.assertIsNone(remove_response.data['mode_tarification_vente_gros'])
+
     def test_code_est_refuse_si_une_famille_sort_de_sa_plage(self):
         promo_response = self.creer_code(code='GROS-PLAGE-001')
         self.assertEqual(promo_response.status_code, 201, promo_response.data)
@@ -147,6 +273,12 @@ class CodePromoVenteGrosTests(APITestCase):
         self.assertIn('code_promo', response.data)
 
     def test_remise_par_famille_et_volume_essence_en_litres(self):
+        PalierPrixGros.objects.create(
+            content_type=ContentType.objects.get_for_model(FormatGrosEssence),
+            object_id=self.format_gros.id,
+            quantite_min=2,
+            prix_unitaire=Decimal('70000.00'),
+        )
         PanierLigneFormatGrosEssence.objects.create(
             panier=self.panier,
             format_gros=self.format_gros,
@@ -179,6 +311,10 @@ class CodePromoVenteGrosTests(APITestCase):
 
         self.assertEqual(apply_response.status_code, 200, apply_response.data)
         self.assertEqual(apply_response.data['remise_montant'], '12000.00')
+        self.assertEqual(
+            apply_response.data['lignes_formats_gros_essence'][0]['prix_unitaire_snapshot'],
+            '80000.00',
+        )
 
     def test_code_ne_peut_pas_etre_reutilise_apres_commande(self):
         promo_response = self.creer_code(

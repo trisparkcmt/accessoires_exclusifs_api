@@ -281,29 +281,62 @@ class LiaLocalModelTests(TestCase):
         self.assertEqual(response['essences_pre_faites'], [])
 
     def test_recalls_last_custom_formula_from_natural_composition_question(self):
-        response = recommander_local(
+        saved_proposals = [{
+            'role': 'assistant',
+            'content': 'Voici une création sur mesure.',
+            'metadata': {
+                '_lia_saved_proposal': {
+                    'flacon_id': self.flacon_50.id,
+                    'quantite_demandee_ml': 50,
+                    'essences_pre_faites': [
+                        {'id': self.essence_oud.id, 'quantite_ml': 13.5},
+                        {'id': self.essence_frais.id, 'quantite_ml': 9},
+                    ],
+                },
+            },
+        }]
+        prompts = [
             'De quoi était composer le dernier parfums tu ma composer ??',
+            'Quelle était la composition de ta dernière recommandation ?',
+            "C'était quoi la compo du dernier parfum que tu m'as proposé ?",
+            'Quels ingrédients tu avais mis dans ma dernière création ?',
+            'What was in your last recommendation?',
+        ]
+        for prompt in prompts:
+            with self.subTest(prompt=prompt):
+                response = recommander_local(prompt, saved_proposals=saved_proposals)
+
+                self.assertIn('50 ml', response['message'])
+                self.assertIn('Oud Royal Boisé (13.5 ml)', response['message'])
+                self.assertIn('Agrumes Menthe Frais (9 ml)', response['message'])
+                self.assertEqual(response['flacon_id'], 0)
+                self.assertEqual(response['essences_pre_faites'], [])
+
+    def test_composition_recall_reads_notes_from_latest_ready_to_wear_selection(self):
+        response = recommander_local(
+            'Quelle était la composition de ta dernière recommandation ?',
             saved_proposals=[{
                 'role': 'assistant',
-                'content': 'Voici une création sur mesure.',
+                'content': 'Je vous recommande Élixir Sauvage Intense.',
                 'metadata': {
                     '_lia_saved_proposal': {
-                        'flacon_id': self.flacon_50.id,
-                        'quantite_demandee_ml': 50,
-                        'essences_pre_faites': [
-                            {'id': self.essence_oud.id, 'quantite_ml': 13.5},
-                            {'id': self.essence_frais.id, 'quantite_ml': 9},
-                        ],
+                        'parfums_existants_recommandes': [self.parfum_sauvage.id],
+                        'snapshot': {
+                            'parfums_existants': [{
+                                'id': self.parfum_sauvage.id,
+                                'nom': self.parfum_sauvage.nom,
+                            }],
+                        },
                     },
                 },
             }],
         )
 
-        self.assertIn('50 ml', response['message'])
-        self.assertIn('Oud Royal Boisé (13.5 ml)', response['message'])
-        self.assertIn('Agrumes Menthe Frais (9 ml)', response['message'])
-        self.assertEqual(response['flacon_id'], 0)
-        self.assertEqual(response['essences_pre_faites'], [])
+        self.assertIn('Élixir Sauvage Intense', response['message'])
+        self.assertIn('Bergamote, Poivre', response['message'])
+        self.assertIn('Lavande, Poivre rose', response['message'])
+        self.assertIn('Ambroxan, Cèdre', response['message'])
+        self.assertEqual(response['parfums_existants_recommandes'], [])
 
     def test_finds_cheapest_perfume_in_previous_saved_selection(self):
         response = recommander_local(
@@ -956,6 +989,8 @@ class LiaLocalModelTests(TestCase):
         for prompt in (
             'Pourquoi tu ma proposer ca ??',
             'non jaime bien uais quese que ta motiver a me proposer ca ??',
+            'Quelles sont les raisons de ta dernière recommandation ?',
+            'What made you choose this formula?',
         ):
             with self.subTest(prompt=prompt):
                 result = recommander_local(prompt, history=history)

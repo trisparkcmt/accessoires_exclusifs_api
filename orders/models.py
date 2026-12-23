@@ -40,8 +40,70 @@ class Panier(models.Model):
         if self.client:
             return f"Panier de {self.client.user.email}"
         return f"Panier #{self.id}"
-    
+
+    def _recalculer_prix_lignes_vente_gros(self, utiliser_prix_reference=False):
+        from catalogue.models import prix_unitaire_avec_palier_gros
+
+        for ligne in self.lignes_parfums.filter(vente_gros=True).select_related('parfum'):
+            if not ligne.parfum_id:
+                continue
+            prix = (
+                ligne.parfum.prix_actuel
+                if utiliser_prix_reference
+                else prix_unitaire_avec_palier_gros(
+                    ligne.parfum, ligne.quantite, ligne.parfum.prix_actuel
+                )[0]
+            )
+            if ligne.prix_unitaire_snapshot != prix:
+                ligne.prix_unitaire_snapshot = prix
+                ligne.save(update_fields=['prix_unitaire_snapshot', 'sous_total'])
+
+        for ligne in self.lignes_produit_fini_essence.filter(
+            vente_gros=True
+        ).select_related('produit_fini_essence'):
+            if not ligne.produit_fini_essence_id:
+                continue
+            produit = ligne.produit_fini_essence
+            prix = (
+                produit.prix_actuel
+                if utiliser_prix_reference
+                else prix_unitaire_avec_palier_gros(
+                    produit, ligne.quantite, produit.prix_actuel
+                )[0]
+            )
+            if ligne.prix_unitaire_snapshot != prix:
+                ligne.prix_unitaire_snapshot = prix
+                ligne.save(update_fields=['prix_unitaire_snapshot', 'sous_total'])
+
+        for ligne in self.lignes_formats_gros_essence.select_related('format_gros'):
+            if not ligne.format_gros_id:
+                continue
+            format_gros = ligne.format_gros
+            prix = (
+                format_gros.prix_unitaire
+                if utiliser_prix_reference
+                else prix_unitaire_avec_palier_gros(
+                    format_gros, ligne.quantite, format_gros.prix_unitaire
+                )[0]
+            )
+            if ligne.prix_unitaire_snapshot != prix:
+                ligne.prix_unitaire_snapshot = prix
+                ligne.save(update_fields=['prix_unitaire_snapshot', 'sous_total'])
+
     def recalculer_total(self):
+        promo_gros = None
+        if self.code_promo_applique:
+            promo_gros = CodePromoVenteGros.objects.filter(
+                code__iexact=self.code_promo_applique,
+                est_actif=True,
+            ).first()
+        promo_gros_valide = bool(
+            promo_gros and promo_gros.est_valide_pour_panier(self)
+        )
+        self._recalculer_prix_lignes_vente_gros(
+            utiliser_prix_reference=promo_gros_valide
+        )
+
         total_parfums = sum(ligne.sous_total for ligne in self.lignes_parfums.all())
         total_persos = sum(ligne.sous_total for ligne in self.lignes_parfums_perso.all())
         total_accessoires = sum(ligne.sous_total for ligne in self.lignes_accessoires.all())
@@ -62,12 +124,8 @@ class Panier(models.Model):
         self.remise_pourcentage = Decimal('0')
         
         if self.code_promo_applique:
-            promo_gros = CodePromoVenteGros.objects.filter(
-                code__iexact=self.code_promo_applique,
-                est_actif=True,
-            ).first()
             if promo_gros:
-                if promo_gros.est_valide_pour_panier(self):
+                if promo_gros_valide:
                     self.prestataire = None
                     self.remise_pourcentage = Decimal('0')
                     self.remise_montant = promo_gros.calculer_remise_panier(self)

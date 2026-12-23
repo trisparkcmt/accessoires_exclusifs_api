@@ -2047,17 +2047,36 @@ def _latest_custom_formula(
 
 
 def _is_composition_rationale_question(prompt: str) -> bool:
+    if _is_why_single_essence_question(prompt):
+        return False
     norm = normalize_text(prompt)
     asks_why = any(cue in norm for cue in (
-        'pourquoi', 'motive', 'motiver', 'quest ce qui ta motive', 'quest ce qui t a motive',
+        'pourquoi', 'motif', 'motive', 'motiver', 'raison', 'raisons',
+        'quest ce qui ta motive', 'quest ce qui t a motive',
+        'quest ce qui ta pousse', 'quest ce qui t a pousse',
+        'quest ce qui ta fait', 'quest ce qui t a fait',
         'what made you choose', 'why did you choose', 'why choose',
+        'what led you to', 'what was the reason', 'why did you recommend',
     ))
     refers_to_proposal = any(cue in norm for cue in (
         'propose', 'proposer', 'proposition', 'choisi', 'selectionne',
-        'essence', 'composition', 'formule', 'ce parfum', 'cette creation',
-        'ca', 'cela', 'that', 'this',
+        'recommande', 'recommandation', 'essence', 'composition', 'formule',
+        'melange', 'ce parfum', 'cette creation', 'cette formule', 'ce melange',
+        'ca', 'cela', 'that', 'this', 'ces parfums',
     ))
     return asks_why and refers_to_proposal
+
+
+def _is_why_single_essence_question(prompt: str) -> bool:
+    norm = normalize_text(prompt)
+    return (
+        'essence' in norm
+        and any(cue in norm for cue in ('pourquoi', 'why'))
+        and any(cue in norm for cue in (
+            'seule', 'seul', 'unique', 'une essence', 'qu une',
+            'only one', 'single',
+        ))
+    )
 
 
 def _answer_composition_rationale(
@@ -2629,18 +2648,35 @@ def _conversation_fact_recall_kind(prompt: str) -> str | None:
     )):
         return 'budget'
 
-    if 'essence' in norm and any(cue in norm for cue in (
-        'avais choisi', 'avais selectionne', 'tu as choisi', 'tu as selectionne',
-        'quelle essence', 'quelle essences', 'which essence', 'what essence',
-    )):
+    if (
+        'essence' in norm
+        and not _is_composition_rationale_question(prompt)
+        and any(cue in norm for cue in (
+            'avais choisi', 'avais selectionne', 'tu as choisi', 'tu as selectionne',
+            'quelle essence', 'quelle essences', 'which essence', 'what essence',
+        ))
+    ):
         return 'essence'
 
-    asks_what_composed = (
-        'de quoi' in norm
-        and any(cue in norm for cue in ('compose', 'composition', 'formule', 'fait'))
-        and any(cue in norm for cue in ('dernier', 'precedent', 'propose', 'tu ma', 'tu m as'))
-    )
-    if asks_what_composed:
+    asks_about_composition = any(cue in norm for cue in (
+        'composition', 'compo', 'compose', 'formule', 'ingredients',
+        'essences', 'notes olfactives', 'notes', 'mis dans', 'dedans',
+        'what was in', 'what did you put',
+    ))
+    refers_to_previous_recommendation = any(cue in norm for cue in (
+        'dernier', 'derniere', 'precedent', 'precedente', 'plus recent',
+        'plus recente', 'recommandation', 'recommande', 'proposition',
+        'propose', 'tu ma', 'tu m as', 'que tu as fait', 'que tu as cree',
+        'que tu as compose', 'recommandee', 'recommande', 'creation', 'parfum',
+        'last recommendation', 'your last recommendation', 'the last',
+        'previous', 'latest', 'recommended', 'suggested',
+        'you made', 'you created', 'you recommended', 'your recommendation',
+    ))
+    if (
+        asks_about_composition
+        and refers_to_previous_recommendation
+        and not _is_why_single_essence_question(prompt)
+    ):
         return 'composition'
 
     asks_for_lowest_price = any(cue in norm for cue in (
@@ -2751,6 +2787,61 @@ def _answer_conversation_fact_recall(
         return _build_empty_response(answer)
 
     if recall_kind == 'composition':
+        if latest_proposal and latest_proposal[1] == 'parfum_existant':
+            metadata = latest_proposal[2]
+            snapshot = metadata.get('snapshot') or {}
+            snapshot_items = snapshot.get('parfums_existants') or []
+            snapshots_by_id = {
+                str(item.get('id')): item
+                for item in snapshot_items
+                if isinstance(item, dict) and item.get('id')
+            }
+            product_ids = metadata.get('parfums_existants_recommandes') or []
+            product_ids = [
+                item.get('id') if isinstance(item, dict) else item
+                for item in product_ids
+            ]
+            product_ids = [item for item in product_ids if item]
+
+            from catalogue.models import Parfum
+
+            products_by_id = {
+                item.id: item
+                for item in Parfum.objects.filter(id__in=product_ids)
+            }
+            product_details = []
+            for product_id in product_ids[:3]:
+                product = products_by_id.get(product_id)
+                saved = snapshots_by_id.get(str(product_id), {})
+                name = saved.get('nom') or saved.get('name') or (
+                    product.nom if product else ''
+                )
+                if not name:
+                    continue
+                notes = []
+                if product:
+                    for label, field_name in (
+                        ('tête', 'notes_tete'),
+                        ('cœur', 'notes_coeur'),
+                        ('fond', 'notes_fond'),
+                    ):
+                        value = getattr(product, field_name, '')
+                        if value:
+                            notes.append(f"{label} : {value}")
+                notes_text = '; '.join(notes)
+                product_details.append(
+                    f"{name}{' — ' + notes_text if notes_text else ''}"
+                )
+
+            if product_details:
+                details = ' ; '.join(product_details)
+                answer = (
+                    f"Ta dernière recommandation était : {details}. Ce sont les notes enregistrées dans la fiche du parfum."
+                    if lang == 'fr'
+                    else f"Your latest recommendation was: {details}. These are the notes recorded in the perfume listing."
+                )
+                return _build_empty_response(answer)
+
         formula = _latest_custom_formula(history, saved_proposals)
         if not formula:
             answer = (
@@ -3832,6 +3923,7 @@ def _answer_composition_question(
     lang: str,
     prenom: str = '',
     lexicon: dict | None = None,
+    saved_proposals: list[dict] | None = None,
 ) -> dict | None:
     norm = normalize_text(prompt)
     requested_count = extraire_contraintes(prompt).get('nombre_essences')
@@ -3839,21 +3931,12 @@ def _answer_composition_question(
         requested_count
         and any(cue in norm for cue in ('melanger', 'mixer', 'combiner', 'blend', 'accord'))
     )
-    asks_why_single_essence = (
-        'essence' in norm
-        and any(cue in norm for cue in ('pourquoi', 'why'))
-        and any(cue in norm for cue in ('seule', 'seul', 'unique', 'une essence', 'qu une', 'only one', 'single'))
-    )
+    asks_why_single_essence = _is_why_single_essence_question(prompt)
     if not asks_why_single_essence and not asks_to_blend:
         return None
 
-    custom_meta = None
-    if history:
-        for msg in reversed([item for item in history if item.get('role') == 'assistant'][-3:]):
-            kind, meta = _extract_saved_proposal_from_assistant_msg(msg)
-            if kind == 'custom' and meta:
-                custom_meta = meta
-                break
+    formula = _latest_custom_formula(history, saved_proposals)
+    custom_meta = formula[1] if formula else None
 
     if asks_to_blend:
         if custom_meta:
@@ -4856,6 +4939,7 @@ def recommander_local(
         lang,
         prenom,
         lexicon=lexicon,
+        saved_proposals=saved_proposals,
     )
     if composition_answer is not None:
         return composition_answer

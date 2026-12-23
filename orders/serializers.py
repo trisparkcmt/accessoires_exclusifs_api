@@ -200,6 +200,8 @@ class PanierSerializer(serializers.ModelSerializer):
     lignes_diffuseurs = LigneDiffuseurReadSerializer(many=True, read_only=True)
     lignes_formats_gros_essence = LigneFormatGrosEssenceReadSerializer(many=True, read_only=True)
     configuration_vente_gros = serializers.SerializerMethodField()
+    mode_tarification_vente_gros = serializers.SerializerMethodField()
+    message_tarification_vente_gros = serializers.SerializerMethodField()
 
     class Meta:
         model = Panier
@@ -211,6 +213,7 @@ class PanierSerializer(serializers.ModelSerializer):
             'lignes_essence_personnalisee', 'date_creation', 'date_modification',
             'lignes_diffuseurs', 'lignes_formats_gros_essence',
             'configuration_vente_gros',
+            'mode_tarification_vente_gros', 'message_tarification_vente_gros',
         ]
 
     def get_configuration_vente_gros(self, obj):
@@ -221,6 +224,26 @@ class PanierSerializer(serializers.ModelSerializer):
             'minimum_huiles': config.minimum_huiles,
             'minimum_essences_ml': config.minimum_essences_ml,
         }
+
+    def get_mode_tarification_vente_gros(self, obj):
+        if not obj.code_promo_applique:
+            return None
+        promo = CodePromoVenteGros.objects.filter(
+            code__iexact=obj.code_promo_applique,
+            est_actif=True,
+        ).first()
+        if promo and promo.est_valide_pour_panier(obj):
+            return 'code_promo_prix_reference'
+        return None
+
+    def get_message_tarification_vente_gros(self, obj):
+        if self.get_mode_tarification_vente_gros(obj):
+            return (
+                'Code promo gros appliqué sur les prix de référence : les paliers '
+                'de gros ne sont pas cumulés. Parfums et huiles utilisent leur prix '
+                'catalogue; les essences en vrac utilisent le prix de leur format.'
+            )
+        return None
 
 
 # ============================================================
@@ -1161,6 +1184,14 @@ class PasserCommandeSerializer(serializers.Serializer):
         ).first() if panier.code_promo_applique else None
         if promo_gros:
             if not promo_gros.est_valide_pour_panier(panier):
+                raise serializers.ValidationError({
+                    'code_promo_applique': (
+                        'Le code de vente en gros n’est plus valide pour les quantités '
+                        'actuelles de ce panier.'
+                    )
+                })
+            panier.recalculer_total()
+            if panier.code_promo_applique.casefold() != promo_gros.code.casefold():
                 raise serializers.ValidationError({
                     'code_promo_applique': (
                         'Le code de vente en gros n’est plus valide pour les quantités '
