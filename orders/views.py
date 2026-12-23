@@ -7,7 +7,7 @@ import string
 from decimal import Decimal
 from rest_framework.views import APIView
 from rest_framework.response import Response
-from rest_framework import status
+from rest_framework import status, mixins
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.pagination import PageNumberPagination
 from django.db import transaction
@@ -23,7 +23,8 @@ from orders.models import (
     PanierLigneFormatGrosEssence,
     Commande,
     Facture,
-    CodePromoAdmin
+    CodePromoAdmin,
+    CodePromoVenteGros,
 )
 from laboratoire.models import ParfumPersonnalise
 from orders.utils import get_or_create_panier
@@ -41,6 +42,7 @@ from orders.serializers import (
     FactureSerializer,
     AdminFactureSerializer,
     CodePromoAdminSerializer,
+    CodePromoVenteGrosSerializer,
     CommanderCompositionDirecteSerializer,
     PasserCommandeCompositionDirecteSerializer
 )
@@ -613,10 +615,13 @@ class AppliquerCodePromoView(APIView):
         panier_id = serializer.validated_data.get('panier_id')
         prestataire = serializer.validated_data.get('prestataire_obj')
         promo_admin = serializer.validated_data.get('promo_admin_obj')
+        promo_vente_gros = serializer.validated_data.get('promo_vente_gros_obj')
         code_promo = serializer.validated_data['code_promo'].strip()
         
         with transaction.atomic():
-            panier = get_or_create_panier(request, panier_id)
+            panier = serializer.validated_data.get('panier_obj') or get_or_create_panier(
+                request, panier_id
+            )
             panier.code_promo_applique = code_promo
             if prestataire:
                 panier.prestataire = prestataire
@@ -624,6 +629,9 @@ class AppliquerCodePromoView(APIView):
             elif promo_admin:
                 panier.prestataire = None
                 panier.remise_pourcentage = promo_admin.reduction_pourcentage
+            elif promo_vente_gros:
+                panier.prestataire = None
+                panier.remise_pourcentage = Decimal('0')
             panier.recalculer_total()
             
         return Response(PanierSerializer(panier, context={'request': request}).data, status=status.HTTP_200_OK)
@@ -1361,6 +1369,18 @@ class AdminCodePromoViewSet(viewsets.ModelViewSet):
             _send_promo_notifications()
         else:
             threading.Thread(target=_send_promo_notifications, daemon=True).start()
+
+
+class AdminCodePromoVenteGrosViewSet(
+    mixins.CreateModelMixin,
+    mixins.ListModelMixin,
+    viewsets.GenericViewSet,
+):
+    queryset = CodePromoVenteGros.objects.select_related(
+        'client__user', 'panier_source', 'commande_utilisatrice'
+    ).order_by('-date_creation')
+    serializer_class = CodePromoVenteGrosSerializer
+    permission_classes = [IsAuthenticated, IsSuperUser]
 
 
 # ============================================================

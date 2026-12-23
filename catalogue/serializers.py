@@ -2,6 +2,7 @@
 from decimal import Decimal
 import json
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import IntegrityError, transaction
 from rest_framework import serializers
 from drf_spectacular.utils import extend_schema_field
 from drf_spectacular.types import OpenApiTypes
@@ -10,6 +11,36 @@ from .utils import get_similar_products, validate_short_video
 
 from .models import CategorieParfum, LotEssence, ProduitFiniEssence, FormatGrosEssence, PalierPrixGros, VenteGrosConfig, Tag, TagParfum, TagEssence, TagAccessoire, Parfum, Essence, Accessoire, Flacon, TypeAccessoire, TypeFlacon, Favori, Ingredient, NotificationCatalogue, MouvementStock, DiffuseurParfum, EntrepriseInfo
 from django.contrib.contenttypes.models import ContentType
+
+
+def _details_vente_gros(produit, type_produit):
+    config = VenteGrosConfig.get_solo()
+    minimums = {
+        'parfum': (config.minimum_parfums, 'unites'),
+        'huile': (config.minimum_huiles, 'unites'),
+        'format_essence': (config.minimum_essences_ml, 'ml'),
+    }
+    minimum, unite_minimum = minimums[type_produit]
+    content_type = ContentType.objects.get_for_model(produit)
+    paliers = PalierPrixGros.objects.filter(
+        content_type=content_type,
+        object_id=produit.pk,
+        actif=True,
+    ).order_by('quantite_min')
+    return {
+        'minimum_commande_gros': minimum,
+        'unite_minimum': unite_minimum,
+        'paliers': [
+            {
+                'quantite_min': palier.quantite_min,
+                'prix_unitaire': str(palier.prix_unitaire),
+                'unite_quantite': (
+                    'formats' if type_produit == 'format_essence' else 'unites'
+                ),
+            }
+            for palier in paliers
+        ],
+    }
 
 
 # catalogue/serializers.py (ajouter après les imports existants)
@@ -233,6 +264,7 @@ class ParfumSerializer(serializers.ModelSerializer):
     reference_sku       = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     produits_similaires = serializers.SerializerMethodField()
     is_favori = serializers.SerializerMethodField()
+    vente_gros = serializers.SerializerMethodField()
 
     def validate_reference_sku(self, value):
         if value is None:
@@ -256,6 +288,7 @@ class ParfumSerializer(serializers.ModelSerializer):
             'image_principale', 'image_supp_1', 'image_supp_2', 'image_supp_3', 'image_supp_4',  'stock_quantite', 'seuil_alerte_stock',
             'date_creation','produits_similaires', 'is_favori', 'categorie','description_longue','description_ia',
             'boutique',
+            'vente_gros',
         ]
         read_only_fields = ['boutique']
 
@@ -275,12 +308,21 @@ class ParfumSerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         representation = super().to_representation(instance)
+        from .vente_gros import requete_vente_gros
+        if not requete_vente_gros(self.context.get('request')):
+            representation.pop('vente_gros', None)
         representation['tags'] = TagParfumSerializer(instance.tags_associes.all(), many=True).data
         representation['image_principale'] = get_image_url(self.context.get('request'), instance.image_principale)
         for i in range(1, 5):
             img_field = f'image_supp_{i}'
             representation[img_field] = get_image_url(self.context.get('request'), getattr(instance, img_field))
         return representation
+
+    def get_vente_gros(self, obj):
+        from .vente_gros import requete_vente_gros
+        if not requete_vente_gros(self.context.get('request')):
+            return None
+        return _details_vente_gros(obj, 'parfum')
 
     @extend_schema_field(OpenApiTypes.STR)
     def get_prix_actuel(self, obj):
@@ -573,10 +615,24 @@ class ProduitFiniEssencePublicSerializer(serializers.ModelSerializer):
     image_principale = serializers.SerializerMethodField()
     stock_disponible = serializers.SerializerMethodField()
     is_favori = serializers.SerializerMethodField()
+    vente_gros = serializers.SerializerMethodField()
 
     class Meta:
         model = ProduitFiniEssence
-        fields = ['id', 'essence', 'essence_details', 'image_principale', 'marque', 'nom', 'categorie', 'taille_ml', 'prix', 'prix_promotionnel', 'prix_actuel', 'stock_disponible', 'is_favori', 'actif']
+        fields = ['id', 'essence', 'essence_details', 'image_principale', 'marque', 'nom', 'categorie', 'taille_ml', 'prix', 'prix_promotionnel', 'prix_actuel', 'stock_disponible', 'is_favori', 'actif', 'vente_gros']
+
+    def to_representation(self, instance):
+        representation = super().to_representation(instance)
+        from .vente_gros import requete_vente_gros
+        if not requete_vente_gros(self.context.get('request')):
+            representation.pop('vente_gros', None)
+        return representation
+
+    def get_vente_gros(self, obj):
+        from .vente_gros import requete_vente_gros
+        if not requete_vente_gros(self.context.get('request')):
+            return None
+        return _details_vente_gros(obj, 'huile')
 
     def get_image_principale(self, obj):
         return get_image_url(self.context.get('request'), obj.essence.image_principale) if obj.essence else None
@@ -728,14 +784,18 @@ def verifier_prix_plancher(produit, prix, marge_minimale_pct):
 class FormatGrosEssenceSerializer(serializers.ModelSerializer):
     essence_nom = serializers.CharField(source='essence.nom_complet', read_only=True)
     stock_disponible_ml = serializers.SerializerMethodField()
+    vente_gros = serializers.SerializerMethodField()
 
     class Meta:
         model = FormatGrosEssence
-        fields = ['id', 'essence', 'essence_nom', 'nom', 'volume_ml', 'prix_unitaire', 'marge_minimale_pct', 'stock_disponible_ml', 'actif', 'date_creation']
+        fields = ['id', 'essence', 'essence_nom', 'nom', 'volume_ml', 'prix_unitaire', 'marge_minimale_pct', 'stock_disponible_ml', 'actif', 'date_creation', 'vente_gros']
         read_only_fields = ['id', 'essence_nom', 'stock_disponible_ml', 'date_creation']
 
     def get_stock_disponible_ml(self, obj):
         return obj.essence.stock_total_ml()
+
+    def get_vente_gros(self, obj):
+        return _details_vente_gros(obj, 'format_essence')
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -833,6 +893,20 @@ class PalierPrixGrosSerializer(serializers.ModelSerializer):
         prix = attrs.get('prix_unitaire', getattr(self.instance, 'prix_unitaire', None))
         quantite_min = attrs.get('quantite_min', getattr(self.instance, 'quantite_min', None))
         marge = attrs.get('marge_minimale_pct', getattr(self.instance, 'marge_minimale_pct', 20))
+        existing_tiers = PalierPrixGros.objects.filter(
+            content_type=ContentType.objects.get_for_model(produit),
+            object_id=produit.pk,
+            quantite_min=quantite_min,
+        )
+        if self.instance:
+            existing_tiers = existing_tiers.exclude(pk=self.instance.pk)
+        if quantite_min is not None and existing_tiers.exists():
+            raise serializers.ValidationError({
+                'quantite_min': (
+                    'Un palier existe déjà pour ce produit et cette quantité minimale. '
+                    'Modifiez le palier existant plutôt que de le recréer.'
+                )
+            })
         if prix is not None:
             verifier_prix_plancher(produit, prix, marge)
         if quantite_min is not None and prix is not None:
@@ -851,9 +925,26 @@ class PalierPrixGrosSerializer(serializers.ModelSerializer):
         produit = validated_data.pop('_produit')
         validated_data.pop('type_produit', None)
         validated_data.pop('produit_id', None)
-        return PalierPrixGros.objects.create(
-            content_type=ContentType.objects.get_for_model(produit), object_id=produit.pk, **validated_data
-        )
+        try:
+            with transaction.atomic():
+                return PalierPrixGros.objects.create(
+                    content_type=ContentType.objects.get_for_model(produit),
+                    object_id=produit.pk,
+                    **validated_data,
+                )
+        except IntegrityError as exc:
+            if PalierPrixGros.objects.filter(
+                content_type=ContentType.objects.get_for_model(produit),
+                object_id=produit.pk,
+                quantite_min=validated_data.get('quantite_min'),
+            ).exists():
+                raise serializers.ValidationError({
+                    'quantite_min': (
+                        'Un palier existe déjà pour ce produit et cette quantité minimale. '
+                        'Modifiez le palier existant plutôt que de le recréer.'
+                    )
+                }) from exc
+            raise
 
     def update(self, instance, validated_data):
         validated_data.pop('_produit', None)

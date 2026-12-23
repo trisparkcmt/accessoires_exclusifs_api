@@ -20,7 +20,9 @@ from orders.models import (
     CommandeLigneDiffuseurParfum,
     CommandeLigneFormatGrosEssence,
     Facture,
-    CodePromoAdmin
+    CodePromoAdmin,
+    CodePromoVenteGros,
+    resume_panier_vente_gros,
 )
 from catalogue.models import Parfum, Accessoire, ProduitFiniEssence, FormatGrosEssence, VenteGrosConfig, prix_unitaire_avec_palier_gros
 from catalogue.vente_gros import erreur_eligibilite_vente_gros
@@ -397,6 +399,40 @@ class AppliquerCodePromoSerializer(serializers.Serializer):
 
     def validate(self, data):
         code = data['code_promo'].strip()
+
+        promo_gros = CodePromoVenteGros.objects.filter(
+            code__iexact=code,
+            est_actif=True,
+        ).first()
+        if promo_gros:
+            request = self.context.get('request')
+            user = request.user if request else None
+            if not user or not user.is_authenticated:
+                raise serializers.ValidationError({
+                    'code_promo': 'Connectez-vous au compte auquel ce code a été attribué.'
+                })
+            client = getattr(user, 'client', None)
+            if not client or promo_gros.client_id != client.pk:
+                raise serializers.ValidationError({
+                    'code_promo': 'Ce code promo est attribué à un autre client.'
+                })
+            if promo_gros.commande_utilisatrice_id:
+                raise serializers.ValidationError({
+                    'code_promo': 'Ce code promo a déjà été utilisé.'
+                })
+            from orders.utils import get_or_create_panier
+
+            panier = get_or_create_panier(request, data.get('panier_id'))
+            if panier.client_id != client.pk or not promo_gros.est_valide_pour_panier(panier):
+                raise serializers.ValidationError({
+                    'code_promo': (
+                        'Ce code ne s’applique plus : les familles ou quantités du panier '
+                        'ne respectent pas les limites définies.'
+                    )
+                })
+            data['promo_vente_gros_obj'] = promo_gros
+            data['panier_obj'] = panier
+            return data
         
         # 1. Chercher si c'est un prestataire actif
         try:
@@ -442,6 +478,154 @@ class AppliquerCodePromoSerializer(serializers.Serializer):
 
 
   
+class CodePromoVenteGrosSerializer(serializers.ModelSerializer):
+    panier_id = serializers.IntegerField(write_only=True)
+    client_id = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = CodePromoVenteGros
+        fields = [
+            'id',
+            'code',
+            'panier_id',
+            'client_id',
+            'mode_remise',
+            'montant_global',
+            'montant_parfums',
+            'montant_huiles',
+            'montant_essences',
+            'familles_autorisees',
+            'min_parfums',
+            'max_parfums',
+            'min_huiles',
+            'max_huiles',
+            'min_essences_litres',
+            'max_essences_litres',
+            'est_actif',
+            'commande_utilisatrice',
+            'date_creation',
+            'date_modification',
+        ]
+        read_only_fields = [
+            'id',
+            'client_id',
+            'familles_autorisees',
+            'commande_utilisatrice',
+            'date_creation',
+            'date_modification',
+        ]
+        extra_kwargs = {
+            'code': {'required': False, 'allow_blank': True},
+            'est_actif': {'required': False, 'default': True},
+        }
+
+    def validate_code(self, value):
+        code = value.strip().upper()
+        if not code:
+            return code
+        from utilisateur.models import Prestataire
+
+        if (
+            CodePromoAdmin.objects.filter(code__iexact=code).exists()
+            or CodePromoVenteGros.objects.filter(code__iexact=code).exists()
+            or Prestataire.objects.filter(code_promo__iexact=code).exists()
+        ):
+            raise serializers.ValidationError('Ce code est déjà utilisé.')
+        return code
+
+    def validate(self, attrs):
+        panier_id = attrs.pop('panier_id')
+        try:
+            panier = Panier.objects.select_related('client').get(
+                pk=panier_id,
+                statut='actif',
+            )
+        except Panier.DoesNotExist as exc:
+            raise serializers.ValidationError({
+                'panier_id': 'Panier actif introuvable.'
+            }) from exc
+        if not panier.client_id:
+            raise serializers.ValidationError({
+                'panier_id': 'Le panier doit être lié à un compte client pour émettre un code à usage unique.'
+            })
+
+        resume = resume_panier_vente_gros(panier)
+        if not resume['exclusivement_gros']:
+            raise serializers.ValidationError({
+                'panier_id': 'Le code ne peut être émis que pour un panier composé uniquement d’articles en gros.'
+            })
+
+        familles = [
+            name for name, quantity in resume['quantites'].items() if quantity > 0
+        ]
+        range_fields = {
+            'parfums': ('min_parfums', 'max_parfums'),
+            'huiles': ('min_huiles', 'max_huiles'),
+            'essences': ('min_essences_litres', 'max_essences_litres'),
+        }
+        for famille in familles:
+            min_field, max_field = range_fields[famille]
+            minimum = attrs.get(min_field)
+            maximum = attrs.get(max_field)
+            quantity = resume['quantites'][famille]
+            if minimum is None or maximum is None:
+                raise serializers.ValidationError({
+                    min_field: f"Définissez une quantité minimale et maximale pour la famille {famille}."
+                })
+            if minimum > maximum:
+                raise serializers.ValidationError({
+                    max_field: 'La quantité maximale doit être supérieure ou égale à la quantité minimale.'
+                })
+            if not minimum <= quantity <= maximum:
+                raise serializers.ValidationError({
+                    min_field: (
+                        f"Le panier contient {quantity} pour {famille}; "
+                        f"la plage configurée est {minimum} à {maximum}."
+                    )
+                })
+
+        mode = attrs.get('mode_remise')
+        if mode == 'globale':
+            if attrs.get('montant_global', Decimal('0')) <= 0:
+                raise serializers.ValidationError({
+                    'montant_global': 'Indiquez un montant de remise global supérieur à zéro.'
+                })
+        else:
+            if not any(
+                attrs.get(field, Decimal('0')) > 0
+                for field in ('montant_parfums', 'montant_huiles', 'montant_essences')
+            ):
+                raise serializers.ValidationError({
+                    'mode_remise': 'Indiquez un montant positif pour au moins une famille.'
+                })
+
+        attrs['panier_source'] = panier
+        attrs['client'] = panier.client
+        attrs['familles_autorisees'] = familles
+        return attrs
+
+    def create(self, validated_data):
+        if not validated_data.get('code'):
+            import secrets
+
+            from utilisateur.models import Prestataire
+
+            while True:
+                candidate = f"GROS-{secrets.token_hex(4).upper()}"
+                if (
+                    not CodePromoAdmin.objects.filter(code__iexact=candidate).exists()
+                    and not CodePromoVenteGros.objects.filter(
+                        code__iexact=candidate
+                    ).exists()
+                    and not Prestataire.objects.filter(
+                        code_promo__iexact=candidate
+                    ).exists()
+                ):
+                    validated_data['code'] = candidate
+                    break
+        return super().create(validated_data)
+
+
 class UserToClientRelatedField(serializers.PrimaryKeyRelatedField):
     def __init__(self, **kwargs):
         from utilisateur.models import User
@@ -971,6 +1155,26 @@ class PasserCommandeSerializer(serializers.Serializer):
         # Récupérer le panier actif
         from orders.utils import get_or_create_panier
         panier = get_or_create_panier(request, panier_id)
+
+        promo_gros = CodePromoVenteGros.objects.filter(
+            code__iexact=panier.code_promo_applique
+        ).first() if panier.code_promo_applique else None
+        if promo_gros:
+            if not promo_gros.est_valide_pour_panier(panier):
+                raise serializers.ValidationError({
+                    'code_promo_applique': (
+                        'Le code de vente en gros n’est plus valide pour les quantités '
+                        'actuelles de ce panier.'
+                    )
+                })
+            panier.remise_montant = promo_gros.calculer_remise_panier(panier)
+            panier.remise_pourcentage = Decimal('0')
+            panier.total = panier.sous_total - panier.remise_montant + panier.frais_livraison
+            panier.save(update_fields=[
+                'remise_montant',
+                'remise_pourcentage',
+                'total',
+            ])
         
         # Vérifier si le panier est vide
         has_items = (
@@ -1083,6 +1287,16 @@ class PasserCommandeSerializer(serializers.Serializer):
             client = None
             
         with transaction.atomic():
+            promo_gros = None
+            if panier.code_promo_applique:
+                promo_gros = CodePromoVenteGros.objects.select_for_update().filter(
+                    code__iexact=panier.code_promo_applique
+                ).first()
+                if promo_gros and not promo_gros.est_valide_pour_panier(panier):
+                    raise serializers.ValidationError({
+                        'code_promo_applique': 'Ce code de vente en gros a déjà été utilisé ou n’est plus valide.'
+                    })
+
             # Créer la commande
             commande = Commande.objects.create(
                 client=client,
@@ -1188,6 +1402,13 @@ class PasserCommandeSerializer(serializers.Serializer):
                     remise_ligne=Decimal('0'),
                     sous_total=ligne.sous_total
                 )
+
+            if promo_gros:
+                promo_gros.commande_utilisatrice = commande
+                promo_gros.save(update_fields=[
+                    'commande_utilisatrice',
+                    'date_modification',
+                ])
 
             # Forcer le premier calcul exact
             commande.recalculer_commande()

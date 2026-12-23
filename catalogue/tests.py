@@ -9,13 +9,14 @@ from rest_framework.test import APITestCase
 from django.test import TestCase, override_settings
 from django.conf import settings
 from django.utils import timezone
+from django.contrib.contenttypes.models import ContentType
 import tempfile, os
 from .utils import get_similar_products
 
 from .models import (
     Tag, TagParfum, Parfum, Essence, Accessoire, Flacon, LotEssence, ProduitFiniEssence, Favori,
     CategorieParfum, TypeAccessoire, TypeFlacon, Ingredient, EntrepriseInfo,
-    VenteGrosConfig,
+    VenteGrosConfig, PalierPrixGros, FormatGrosEssence,
 )
 from utilisateur.models import Serveuse
 
@@ -1768,7 +1769,7 @@ class WholesaleEligibilityTests(APITestCase):
 
     def test_liste_gros_parfums_limitee_aux_categories_choisies(self):
         response = self.client.get(
-            '/api/v1/shop/parfums/?vente_gros=true',
+            '/api/v1/shop/parfums/',
             HTTP_X_VENTE_TYPE='gros',
         )
 
@@ -1776,6 +1777,143 @@ class WholesaleEligibilityTests(APITestCase):
         listed_ids = {item['id'] for item in response.data['resultats']}
         self.assertIn(self.parfum_eligible.id, listed_ids)
         self.assertNotIn(self.parfum_non_eligible.id, listed_ids)
+
+    def test_liste_gros_inclut_minimum_et_paliers_prix(self):
+        PalierPrixGros.objects.create(
+            content_type=ContentType.objects.get_for_model(Parfum),
+            object_id=self.parfum_eligible.id,
+            quantite_min=10,
+            prix_unitaire=Decimal('20000.00'),
+        )
+
+        response = self.client.get(
+            '/api/v1/shop/parfums/',
+            HTTP_X_VENTE_TYPE='gros',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        parfum = next(
+            item for item in response.data['resultats']
+            if item['id'] == self.parfum_eligible.id
+        )
+        self.assertEqual(parfum['vente_gros']['minimum_commande_gros'], 10)
+        self.assertEqual(
+            parfum['vente_gros']['paliers'],
+            [{
+                'quantite_min': 10,
+                'prix_unitaire': '20000.00',
+                'unite_quantite': 'unites',
+            }],
+        )
+
+    def test_liste_formats_gros_inclut_minimum_et_paliers(self):
+        essence = Essence.objects.create(
+            marque='Maison',
+            nom='Essence en gros',
+            code_reference='ESS-GROS-DETAIL-001',
+            prix_par_ml=Decimal('10.00'),
+            actif=True,
+        )
+        LotEssence.objects.create(
+            essence=essence,
+            stock_ml=Decimal('20000.00'),
+            actif=True,
+        )
+        format_gros = FormatGrosEssence.objects.create(
+            essence=essence,
+            nom='5 litres',
+            volume_ml=5000,
+            prix_unitaire=Decimal('40000.00'),
+            actif=True,
+        )
+        PalierPrixGros.objects.create(
+            content_type=ContentType.objects.get_for_model(FormatGrosEssence),
+            object_id=format_gros.id,
+            quantite_min=2,
+            prix_unitaire=Decimal('35000.00'),
+        )
+
+        response = self.client.get(
+            '/api/v1/shop/gros/formats-essence/',
+            HTTP_X_VENTE_TYPE='gros',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        format_data = next(
+            item for item in response.data
+            if item['id'] == format_gros.id
+        )
+        self.assertEqual(
+            format_data['vente_gros']['minimum_commande_gros'],
+            self.config.minimum_essences_ml,
+        )
+        self.assertEqual(format_data['vente_gros']['unite_minimum'], 'ml')
+        self.assertEqual(
+            format_data['vente_gros']['paliers'][0]['prix_unitaire'],
+            '35000.00',
+        )
+
+    def test_liste_huiles_gros_inclut_minimum_et_paliers(self):
+        essence = Essence.objects.create(
+            marque='Maison',
+            nom='Huile en gros',
+            code_reference='ESS-GROS-HUILE-001',
+            prix_par_ml=Decimal('10.00'),
+            actif=True,
+        )
+        produit = ProduitFiniEssence.objects.create(
+            essence=essence,
+            taille_ml=30,
+            prix=Decimal('5000.00'),
+            actif=True,
+        )
+        LotEssence.objects.create(
+            essence=essence,
+            stock_ml=Decimal('1000.00'),
+            actif=True,
+        )
+        PalierPrixGros.objects.create(
+            content_type=ContentType.objects.get_for_model(ProduitFiniEssence),
+            object_id=produit.id,
+            quantite_min=36,
+            prix_unitaire=Decimal('4500.00'),
+        )
+
+        response = self.client.get(
+            '/api/v1/shop/produits-essence/',
+            HTTP_X_VENTE_TYPE='gros',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        oils = response.data if isinstance(response.data, list) else response.data['resultats']
+        oil = next(
+            item for item in oils
+            if item['id'] == produit.id
+        )
+        self.assertEqual(oil['vente_gros']['minimum_commande_gros'], 36)
+        self.assertEqual(oil['vente_gros']['paliers'][0]['prix_unitaire'], '4500.00')
+
+    def test_creation_palier_duplique_retourne_400_au_lieu_500(self):
+        PalierPrixGros.objects.create(
+            content_type=ContentType.objects.get_for_model(Parfum),
+            object_id=self.parfum_eligible.id,
+            quantite_min=10,
+            prix_unitaire=Decimal('20000.00'),
+        )
+
+        response = self.client.post(
+            '/api/v1/shop/gros/paliers/',
+            {
+                'type_produit': 'parfum',
+                'produit_id': self.parfum_eligible.id,
+                'quantite_min': 10,
+                'prix_unitaire': '19000.00',
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('quantite_min', response.data)
 
     def test_creation_palier_refuse_une_categorie_non_eligible(self):
         response = self.client.post(
@@ -1961,7 +2099,3 @@ class AccessoireDiffuseurVideoTests(APITestCase):
                 r_diff_det = self.client.get(f'/api/v1/shop/diffuseurs/{self.diffuseur.id}/')
                 self.assertEqual(r_diff_det.status_code, 200)
                 self.assertIn('_compressed.mp4', r_diff_det.data['video'])
-
-
-
-

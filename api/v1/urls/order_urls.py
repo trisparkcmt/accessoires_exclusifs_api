@@ -20,6 +20,7 @@ from orders.views import (
     AdminFactureListView,
     AdminFactureRenvoyerView,
     AdminCodePromoViewSet,
+    AdminCodePromoVenteGrosViewSet,
     CommanderCompositionDirecteView,
     AdminStatistiquesBeneficesView,
     AjouterDiffuseurParfumView,
@@ -28,6 +29,11 @@ from orders.views import (
 
 router = DefaultRouter()
 router.register(r'admin/codes-promo', AdminCodePromoViewSet, basename='admin-codes-promo')
+router.register(
+    r'admin/codes-promo-gros',
+    AdminCodePromoVenteGrosViewSet,
+    basename='admin-codes-promo-gros',
+)
 
 urlpatterns = [
     # Panier
@@ -62,4 +68,3 @@ urlpatterns = [
     # Routeur Admin
     path('', include(router.urls)),
 ]
-

@@ -62,6 +62,33 @@ class Panier(models.Model):
         self.remise_pourcentage = Decimal('0')
         
         if self.code_promo_applique:
+            promo_gros = CodePromoVenteGros.objects.filter(
+                code__iexact=self.code_promo_applique,
+                est_actif=True,
+            ).first()
+            if promo_gros:
+                if promo_gros.est_valide_pour_panier(self):
+                    self.prestataire = None
+                    self.remise_pourcentage = Decimal('0')
+                    self.remise_montant = promo_gros.calculer_remise_panier(self)
+                else:
+                    self.code_promo_applique = ''
+                    self.prestataire = None
+            else:
+                self._recalculer_remise_promo_classique(base_remisable)
+        elif self.prestataire:
+            if self.prestataire.statut == 'actif':
+                self.remise_pourcentage = self.prestataire.reduction_client_pourcentage
+                self.remise_montant = base_remisable * (self.remise_pourcentage / 100)
+            else:
+                self.prestataire = None
+
+        self.total = self.sous_total - self.remise_montant + self.frais_livraison
+        self.save(update_fields=['sous_total', 'remise_montant', 'remise_pourcentage', 'code_promo_applique', 'prestataire', 'total'])
+        return self.total
+
+    def _recalculer_remise_promo_classique(self, base_remisable):
+        if self.code_promo_applique:
             # 1. Chercher si c'est un code promo admin actif
             promo_admin = CodePromoAdmin.objects.filter(
                 code__iexact=self.code_promo_applique, 
@@ -95,19 +122,6 @@ class Panier(models.Model):
                 # Code promo invalide, expiré, déjà utilisé ou non autorisé
                 self.code_promo_applique = ""
                 self.prestataire = None
-        elif self.prestataire:
-            # Apply prestataire discount if no promo code
-            if self.prestataire.statut == 'actif':
-                self.remise_pourcentage = self.prestataire.reduction_client_pourcentage
-                self.remise_montant = base_remisable * (self.remise_pourcentage / 100)
-            else:
-                self.prestataire = None
-        
-        self.total = self.sous_total - self.remise_montant + self.frais_livraison
-        self.save(update_fields=['sous_total', 'remise_montant', 'remise_pourcentage', 'code_promo_applique', 'prestataire', 'total'])
-        return self.total
-
-
 class PanierLigneParfum(models.Model):
     panier = models.ForeignKey('orders.Panier', on_delete=models.CASCADE, related_name='lignes_parfums')
     parfum = models.ForeignKey('catalogue.Parfum', on_delete=models.CASCADE)
@@ -342,6 +356,21 @@ class Commande(models.Model):
             montant_apres_remise = self.sous_total - self.remise_code_promo
             self.commission_montant = montant_apres_remise * (self.prestataire.taux_commission / 100)
         elif self.code_promo_utilise:
+            promo_gros = CodePromoVenteGros.objects.filter(
+                code__iexact=self.code_promo_utilise
+            ).first()
+            if promo_gros:
+                self.remise_code_promo = (
+                    promo_gros.calculer_remise_commande(self)
+                    if promo_gros.est_valide_pour_commande(self)
+                    else Decimal('0')
+                )
+                self.commission_montant = Decimal('0')
+                self.total_ttc = (
+                    self.sous_total - self.remise_code_promo + self.frais_livraison
+                )
+                return
+
             # Chercher si c'est un code promo admin
             promo_admin = CodePromoAdmin.objects.filter(code__iexact=self.code_promo_utilise, est_actif=True).first()
             
@@ -1244,6 +1273,260 @@ class CodePromoAdmin(models.Model):
         return f"{self.code} (-{self.reduction_pourcentage}%)"
 
 
+class CodePromoVenteGros(models.Model):
+    MODE_REMISE_CHOICES = (
+        ('globale', 'Remise globale'),
+        ('familles', 'Remise par famille'),
+    )
+    code = models.CharField(max_length=50, unique=True)
+    client = models.ForeignKey(
+        'utilisateur.Client',
+        on_delete=models.CASCADE,
+        related_name='codes_promo_vente_gros',
+    )
+    panier_source = models.ForeignKey(
+        Panier,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='codes_promo_vente_gros',
+    )
+    mode_remise = models.CharField(max_length=12, choices=MODE_REMISE_CHOICES)
+    montant_global = models.DecimalField(
+        max_digits=12, decimal_places=2, default=0, validators=[MinValueValidator(0)]
+    )
+    montant_parfums = models.DecimalField(
+        max_digits=12, decimal_places=2, default=0, validators=[MinValueValidator(0)]
+    )
+    montant_huiles = models.DecimalField(
+        max_digits=12, decimal_places=2, default=0, validators=[MinValueValidator(0)]
+    )
+    montant_essences = models.DecimalField(
+        max_digits=12, decimal_places=2, default=0, validators=[MinValueValidator(0)]
+    )
+    familles_autorisees = models.JSONField(default=list)
+    min_parfums = models.PositiveIntegerField(null=True, blank=True)
+    max_parfums = models.PositiveIntegerField(null=True, blank=True)
+    min_huiles = models.PositiveIntegerField(null=True, blank=True)
+    max_huiles = models.PositiveIntegerField(null=True, blank=True)
+    min_essences_litres = models.DecimalField(
+        max_digits=10, decimal_places=3, null=True, blank=True,
+        validators=[MinValueValidator(0)],
+    )
+    max_essences_litres = models.DecimalField(
+        max_digits=10, decimal_places=3, null=True, blank=True,
+        validators=[MinValueValidator(0)],
+    )
+    est_actif = models.BooleanField(default=True)
+    commande_utilisatrice = models.ForeignKey(
+        'orders.Commande',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='codes_promo_vente_gros_utilises',
+    )
+    date_creation = models.DateTimeField(auto_now_add=True)
+    date_modification = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'code_promo_vente_gros'
+        verbose_name = 'Code promo vente en gros'
+        verbose_name_plural = 'Codes promo vente en gros'
+
+    def __str__(self):
+        return f'{self.code} ({self.client})'
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        for famille, minimum, maximum, max_field in (
+            ('parfums', self.min_parfums, self.max_parfums, 'max_parfums'),
+            ('huiles', self.min_huiles, self.max_huiles, 'max_huiles'),
+            (
+                'essences',
+                self.min_essences_litres,
+                self.max_essences_litres,
+                'max_essences_litres',
+            ),
+        ):
+            if famille in self.familles_autorisees:
+                if minimum is None or maximum is None or minimum > maximum:
+                    errors[max_field] = 'Définissez une plage valide pour cette famille.'
+        if self.mode_remise == 'globale' and self.montant_global <= 0:
+            errors['montant_global'] = 'La remise globale doit être supérieure à zéro.'
+        if self.mode_remise == 'familles' and not any((
+            self.montant_parfums,
+            self.montant_huiles,
+            self.montant_essences,
+        )):
+            errors['mode_remise'] = 'Configurez une remise pour au moins une famille.'
+        if errors:
+            raise ValidationError(errors)
+
+    def bornes_famille(self, famille):
+        return {
+            'parfums': (self.min_parfums, self.max_parfums),
+            'huiles': (self.min_huiles, self.max_huiles),
+            'essences': (self.min_essences_litres, self.max_essences_litres),
+        }[famille]
+
+    def est_valide_pour_resume(self, client, quantites, commande_id=None):
+        if not self.est_actif or client != self.client:
+            return False
+        if self.commande_utilisatrice_id not in (None, commande_id):
+            return False
+        familles_presentes = {
+            famille for famille, quantite in quantites.items() if quantite > 0
+        }
+        familles_autorisees = set(self.familles_autorisees)
+        if not familles_presentes or not familles_presentes.issubset(familles_autorisees):
+            return False
+        for famille in familles_autorisees:
+            minimum, maximum = self.bornes_famille(famille)
+            quantite = quantites.get(famille, 0)
+            if minimum is None or maximum is None or not minimum <= quantite <= maximum:
+                return False
+        return True
+
+    def est_valide_pour_panier(self, panier):
+        resume = resume_panier_vente_gros(panier)
+        if not resume['exclusivement_gros'] or not _toutes_lignes_gros_eligibles(panier):
+            return False
+        if not self.est_valide_pour_resume(panier.client, resume['quantites']):
+            return False
+        return not Commande.objects.filter(
+            client=self.client,
+            code_promo_utilise__iexact=self.code,
+        ).exclude(statut='annulée').exists()
+
+    def calculer_remise(self, sous_totaux):
+        if self.mode_remise == 'globale':
+            return min(self.montant_global, sum(sous_totaux.values()))
+        return sum(
+            min(montant, sous_totaux[famille])
+            for famille, montant in (
+                ('parfums', self.montant_parfums),
+                ('huiles', self.montant_huiles),
+                ('essences', self.montant_essences),
+            )
+        )
+
+    def calculer_remise_panier(self, panier):
+        return self.calculer_remise(resume_panier_vente_gros(panier)['sous_totaux'])
+
+    def est_valide_pour_commande(self, commande):
+        resume = resume_commande_vente_gros(commande)
+        if not resume['exclusivement_gros'] or not _toutes_lignes_gros_eligibles(commande):
+            return False
+        if not self.est_actif or commande.client_id != self.client_id:
+            return False
+        if self.commande_utilisatrice_id not in (None, commande.pk):
+            return False
+        if not self.est_valide_pour_resume(
+            commande.client,
+            resume['quantites'],
+            commande_id=commande.pk,
+        ):
+            return False
+        return not Commande.objects.filter(
+            client=self.client,
+            code_promo_utilise__iexact=self.code,
+        ).exclude(pk=commande.pk).exclude(statut='annulée').exists()
+
+    def calculer_remise_commande(self, commande):
+        return self.calculer_remise(resume_commande_vente_gros(commande)['sous_totaux'])
+
+
+def _resume_lignes_vente_gros(lignes_parfums, lignes_huiles, lignes_essences, lignes_simples):
+    parfums = [ligne for ligne in lignes_parfums if ligne.vente_gros]
+    huiles = [ligne for ligne in lignes_huiles if ligne.vente_gros]
+    essence_lines = list(lignes_essences)
+    quantites = {
+        'parfums': sum(ligne.quantite for ligne in parfums),
+        'huiles': sum(ligne.quantite for ligne in huiles),
+        'essences': sum(
+            Decimal(str(ligne.quantite * ligne.format_gros.volume_ml)) / Decimal('1000')
+            for ligne in essence_lines
+        ),
+    }
+    sous_totaux = {
+        'parfums': sum((ligne.sous_total for ligne in parfums), Decimal('0')),
+        'huiles': sum((ligne.sous_total for ligne in huiles), Decimal('0')),
+        'essences': sum((ligne.sous_total for ligne in essence_lines), Decimal('0')),
+    }
+    exclusivement_gros = bool(any(quantites.values())) and not any(lignes_simples) and all(
+        ligne.vente_gros for ligne in lignes_parfums
+    ) and all(ligne.vente_gros for ligne in lignes_huiles)
+    return {
+        'exclusivement_gros': exclusivement_gros,
+        'quantites': quantites,
+        'sous_totaux': sous_totaux,
+    }
+
+
+def resume_panier_vente_gros(panier):
+    return _resume_lignes_vente_gros(
+        list(panier.lignes_parfums.all()),
+        list(panier.lignes_produit_fini_essence.all()),
+        list(panier.lignes_formats_gros_essence.select_related('format_gros')),
+        list(panier.lignes_accessoires.all())
+        + list(panier.lignes_parfums_perso.all())
+        + list(panier.lignes_essence_personnalisee.all())
+        + list(panier.lignes_diffuseurs.all()),
+    )
+
+
+def resume_commande_vente_gros(commande):
+    return _resume_lignes_vente_gros(
+        list(commande.lignes_parfums.all()),
+        list(commande.lignes_produit_fini_essence.all()),
+        list(commande.lignes_formats_gros_essence.select_related('format_gros')),
+        list(commande.lignes_accessoires.all())
+        + list(commande.lignes_parfums_perso.all())
+        + list(commande.lignes_essence_personnalisee.all())
+        + list(commande.lignes_diffuseurs.all()),
+    )
+
+
+def _toutes_lignes_gros_eligibles(obj):
+    from catalogue.vente_gros import erreur_eligibilite_vente_gros
+    from catalogue.models import VenteGrosConfig
+
+    config = VenteGrosConfig.get_solo()
+    product_lines = (
+        (
+            'parfum',
+            obj.lignes_parfums.filter(vente_gros=True).select_related(
+                'parfum__categorie'
+            ),
+            'parfum',
+        ),
+        (
+            'huile',
+            obj.lignes_produit_fini_essence.filter(vente_gros=True).select_related(
+                'produit_fini_essence__essence'
+            ),
+            'produit_fini_essence',
+        ),
+        (
+            'format_essence',
+            obj.lignes_formats_gros_essence.select_related(
+                'format_gros__essence'
+            ),
+            'format_gros',
+        ),
+    )
+    for kind, lines, product_attr in product_lines:
+        if any(
+            erreur_eligibilite_vente_gros(
+                kind, getattr(line, product_attr), config=config
+            )
+            for line in lines
+        ):
+            return False
+    return True
+
+
 # ============================================================
 # PANIER & COMMANDE DIFFUSEURS
 # ============================================================
@@ -1400,5 +1683,3 @@ class RapportJournalierCaisse(models.Model):
     def __str__(self):
         caissiere_nom = self.caissiere.get_full_name() or self.caissiere.email or self.caissiere.username
         return f"Rapport {self.date} — {caissiere_nom} ({self.recette_totale} FCFA)"
-
-

@@ -10,15 +10,15 @@ def requete_vente_gros(request):
 
 
 def reponse_vente_gros(request):
-    return request.query_params.get('vente_gros', '').strip().lower() in {
-        '1', 'true', 'yes'
-    }
+    return requete_vente_gros(request) or request.query_params.get(
+        'vente_gros', ''
+    ).strip().lower() in {'1', 'true', 'yes'}
 
 
-def erreur_eligibilite_vente_gros(type_produit, produit):
+def erreur_eligibilite_vente_gros(type_produit, produit, config=None):
     from .models import VenteGrosConfig
 
-    config = VenteGrosConfig.get_solo()
+    config = config or VenteGrosConfig.get_solo()
     actif_par_type = {
         'parfum': config.vente_gros_parfums_active,
         'huile': config.vente_gros_huiles_active,

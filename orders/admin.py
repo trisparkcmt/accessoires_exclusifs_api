@@ -5,7 +5,8 @@ from django.utils.safestring import mark_safe
 from .models import (
     Panier, PanierLigneParfum, PanierLigneParfumPerso, PanierLigneAccessoire, PanierLigneDiffuseurParfum,
     Commande, CommandeLigneParfum, CommandeLigneParfumPerso, CommandeLigneAccessoire, CommandeLigneDiffuseurParfum,
-    AffectationLivraison, CodePromoAdmin, RapportJournalierCaisse
+    AffectationLivraison, CodePromoAdmin, CodePromoVenteGros,
+    RapportJournalierCaisse
 )
 
 
@@ -295,6 +296,22 @@ class CodePromoAdminAdmin(admin.ModelAdmin):
     filter_horizontal = ('clients_autorises',)
 
 
+@admin.register(CodePromoVenteGros)
+class CodePromoVenteGrosAdmin(admin.ModelAdmin):
+    list_display = (
+        'code',
+        'client',
+        'mode_remise',
+        'familles_autorisees',
+        'est_actif',
+        'commande_utilisatrice',
+        'date_creation',
+    )
+    list_filter = ('est_actif', 'mode_remise', 'date_creation')
+    search_fields = ('code', 'client__user__email', 'client__user__username')
+    readonly_fields = ('commande_utilisatrice', 'date_creation', 'date_modification')
+
+
 @admin.register(RapportJournalierCaisse)
 class RapportJournalierCaisseAdmin(admin.ModelAdmin):
     list_display = (
@@ -354,4 +371,3 @@ class RapportJournalierCaisseAdmin(admin.ModelAdmin):
             return format_html('<a href="{}" target="_blank" style="padding: 3px 8px; background: #000; color: #fff; border-radius: 4px; text-decoration: none;">📄 PDF</a>', obj.fichier_pdf.url)
         return "Pas de PDF"
     actions_links.short_description = 'Fichier PDF'
-
