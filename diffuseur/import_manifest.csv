@@ -5,3 +5,4 @@ NUMBA-DIFF-GOLD-CYL,Diffuseur NUMBA cylindrique doré,NUMBA,15000,5,1,,PXL_20261
 NUMBA-DIFF-SILVER-CYL,Diffuseur NUMBA cylindrique argenté,NUMBA,15000,5,1,,PXL_20261110_133529253.PORTRAIT.jpg.jpeg,,,,,,,,,false,,false,true
 NUMBA-DIFF-WHITE-SQUARE,Diffuseur NUMBA carré blanc,NUMBA,15000,5,1,,PXL_20261204_172933556.PORTRAIT.jpg.jpeg,,,,,,,,,false,,false,true
 NUMBA-DIFF-BLACK-SQUARE,Diffuseur NUMBA carré noir,NUMBA,15000,5,1,,PXL_20261204_173000209.PORTRAIT.ORIGINAL.jpg.jpeg;PXL_20261204_173004984.PORTRAIT.ORIGINAL.jpg.jpeg,,,,,,,,,false,,false,true
+NUMBA-DIFF-RECT-SET-WB,Ensemble diffuseurs NUMBA rectangulaires blanc et noir,NUMBA,30000,8,1,,PXL_20261110_133354951.PORTRAIT.jpg (1).jpeg,,blanc et noir,,,,,,,false,,false,true
