@@ -1,8 +1,11 @@
 ﻿reference_sku,nom,marque,prix_unitaire,stock_quantite,seuil_alerte_stock,description,images,materiau,couleur,dimensions,poids_grammes,type_technologie,capacite_reservoir_ml,type_alimentation,nombre_vitesses,est_connecte,surface_couverture_m2,a_jeux_de_lumiere,actif
-NUMBA-DIFF-WHITE-RECT,Diffuseur NUMBA rectangulaire blanc,NUMBA,15000,5,1,,PXL_20261110_133030342.PORTRAIT.jpg.jpeg;PXL_20261110_133305112.PORTRAIT.jpg.jpeg,,,,,,,,,false,,false,true
-NUMBA-DIFF-BLACK-RECT,Diffuseur NUMBA rectangulaire noir,NUMBA,15000,5,1,,PXL_20261110_133114471.PORTRAIT.jpg.jpeg;PXL_20261110_133214773.PORTRAIT.jpg.jpeg,,,,,,,,,false,,false,true
-NUMBA-DIFF-GOLD-CYL,Diffuseur NUMBA cylindrique doré,NUMBA,15000,5,1,,PXL_20261110_133507077.PORTRAIT.jpg.jpeg,,,,,,,,,false,,false,true
-NUMBA-DIFF-SILVER-CYL,Diffuseur NUMBA cylindrique argenté,NUMBA,15000,5,1,,PXL_20261110_133529253.PORTRAIT.jpg.jpeg,,,,,,,,,false,,false,true
-NUMBA-DIFF-WHITE-SQUARE,Diffuseur NUMBA carré blanc,NUMBA,15000,5,1,,PXL_20261204_172933556.PORTRAIT.jpg.jpeg,,,,,,,,,false,,false,true
-NUMBA-DIFF-BLACK-SQUARE,Diffuseur NUMBA carré noir,NUMBA,15000,5,1,,PXL_20261204_173000209.PORTRAIT.ORIGINAL.jpg.jpeg;PXL_20261204_173004984.PORTRAIT.ORIGINAL.jpg.jpeg,,,,,,,,,false,,false,true
-NUMBA-DIFF-RECT-SET-WB,Ensemble diffuseurs NUMBA rectangulaires blanc et noir,NUMBA,30000,8,1,,PXL_20261110_133354951.PORTRAIT.jpg (1).jpeg,,blanc et noir,,,,,,,false,,false,true
+NUMBA-DIFF-WHITE-RECT,Diffuseur NUMBA rectangulaire blanc liseré doré,NUMBA,35000,10,1,,PXL_20261110_133030342.PORTRAIT.jpg.jpeg,,blanc et doré,,,,,,,false,,false,true
+NUMBA-DIFF-WHITE-GLOSSY,Diffuseur NUMBA rectangulaire blanc brillant,NUMBA,35000,10,1,,PXL_20261110_133305112.PORTRAIT.jpg.jpeg,,blanc,,,,,,,false,,false,true
+NUMBA-DIFF-BLACK-RECT,Diffuseur NUMBA rectangulaire noir liseré doré,NUMBA,35000,10,1,,PXL_20261110_133114471.PORTRAIT.jpg.jpeg,,noir et doré,,,,,,,false,,false,true
+NUMBA-DIFF-BLACK-GLOSSY,Diffuseur NUMBA rectangulaire noir brillant,NUMBA,35000,10,1,,PXL_20261110_133214773.PORTRAIT.jpg.jpeg,,noir,,,,,,,false,,false,true
+NUMBA-DIFF-RECT-SET-WB,Diffuseur NUMBA duo blanc et noir,NUMBA,35000,10,1,,PXL_20261110_133354951.PORTRAIT.jpg (1).jpeg,,blanc et noir,,,,,,,false,,false,true
+NUMBA-DIFF-GOLD-CYL,Diffuseur NUMBA cylindrique doré,NUMBA,35000,10,1,,PXL_20261110_133507077.PORTRAIT.jpg.jpeg,,doré,,,,,,,false,,false,true
+NUMBA-DIFF-SILVER-CYL,Diffuseur NUMBA cylindrique argenté,NUMBA,35000,10,1,,PXL_20261110_133529253.PORTRAIT.jpg.jpeg,,argenté,,,,,,,false,,false,true
+NUMBA-DIFF-WHITE-SQUARE,Diffuseur NUMBA carré blanc,NUMBA,35000,10,1,,PXL_20261204_172933556.PORTRAIT.jpg.jpeg,,blanc,,,,,,,false,,false,true
+NUMBA-DIFF-BLACK-SQUARE,Diffuseur NUMBA carré noir,NUMBA,35000,10,1,,PXL_20261204_173000209.PORTRAIT.ORIGINAL.jpg.jpeg,,noir,,,,,,,false,,false,true
+NUMBA-DIFF-BLACK-SQUARE-2,Diffuseur NUMBA carré noir brillant,NUMBA,35000,10,1,,PXL_20261204_173004984.PORTRAIT.ORIGINAL.jpg.jpeg,,noir,,,,,,,false,,false,true

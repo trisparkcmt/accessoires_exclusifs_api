@@ -2099,3 +2099,80 @@ class AccessoireDiffuseurVideoTests(APITestCase):
                 r_diff_det = self.client.get(f'/api/v1/shop/diffuseurs/{self.diffuseur.id}/')
                 self.assertEqual(r_diff_det.status_code, 200)
                 self.assertIn('_compressed.mp4', r_diff_det.data['video'])
+
+
+class ImportNumbaDiffuseursTests(TestCase):
+    """Tests pour le script et le manifeste d'import des diffuseurs NUMBA."""
+
+    def test_manifest_et_dedup_images_distinctes(self):
+        from pathlib import Path
+        from catalogue.management.commands.import_numba_diffuseurs import (
+            DEFAULT_SOURCE_DIR,
+            _unique_images,
+            _validate_manifest,
+        )
+
+        manifest_path = Path(DEFAULT_SOURCE_DIR) / 'import_manifest.csv'
+        distinct_images = _unique_images(DEFAULT_SOURCE_DIR)
+        self.assertEqual(len(distinct_images), 10)
+
+        products = _validate_manifest(DEFAULT_SOURCE_DIR, manifest_path)
+        self.assertEqual(len(products), 10)
+        for product in products:
+            self.assertEqual(product['prix_unitaire'], Decimal('35000'))
+            self.assertEqual(product['stock_quantite'], 10)
+            self.assertTrue(product['actif'])
+            self.assertEqual(len(product['images']), 1)
+
+    def test_import_apply_dissocie_anciennes_images_supp(self):
+        from pathlib import Path
+        from django.core.management import call_command
+        from .models import DiffuseurParfum
+
+        with tempfile.TemporaryDirectory() as tmp_dir, tempfile.TemporaryDirectory() as tmp_media:
+            src_dir = Path(tmp_dir)
+            img1 = creer_image_test('d1.jpg')
+            img2 = creer_image_test('d2.jpg', couleur=(0, 255, 0))
+            (src_dir / 'd1.jpg').write_bytes(img1.read())
+            (src_dir / 'd2.jpg').write_bytes(img2.read())
+            # Copie binaire exacte avec '(1)' -> doit être ignorée par --write-template
+            (src_dir / 'd1 (1).jpg').write_bytes((src_dir / 'd1.jpg').read_bytes())
+
+            with override_settings(
+                MEDIA_ROOT=tmp_media,
+                STORAGES={
+                    'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+                    'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
+                },
+            ):
+                manifest_path = src_dir / 'import_manifest.csv'
+                call_command('import_numba_diffuseurs', source_dir=src_dir, write_template=True)
+
+                import csv
+                with manifest_path.open('r', encoding='utf-8-sig', newline='') as fh:
+                    rows = list(csv.DictReader(fh))
+                self.assertEqual(len(rows), 2)
+                self.assertEqual(rows[0]['prix_unitaire'], '35000')
+                self.assertEqual(rows[0]['stock_quantite'], '10')
+                self.assertEqual(rows[0]['actif'], 'true')
+
+                # Pré-créer le premier SKU avec une image_supp_1 pour vérifier que --apply la nettoie sans erreur
+                old = DiffuseurParfum.objects.create(
+                    reference_sku=rows[0]['reference_sku'],
+                    nom='Ancien Nom',
+                    marque='NUMBA',
+                    prix_unitaire=Decimal('15000.00'),
+                    stock_quantite=5,
+                    image_supp_1='diffuseurs/galerie/old.webp',
+                    actif=False,
+                )
+
+                call_command('import_numba_diffuseurs', source_dir=src_dir, apply=True)
+                old.refresh_from_db()
+                self.assertEqual(old.prix_unitaire, Decimal('35000.00'))
+                self.assertEqual(old.stock_quantite, 10)
+                self.assertTrue(old.actif)
+                self.assertEqual(old.image_supp_1.name, '')
+                self.assertEqual(old.type_technologie, 'ultrasons')
+                self.assertEqual(DiffuseurParfum.objects.count(), 2)
+

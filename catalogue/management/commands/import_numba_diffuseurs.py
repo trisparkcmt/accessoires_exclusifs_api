@@ -44,14 +44,25 @@ MANIFEST_FIELDS = (
 )
 
 
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as source_file:
+        for chunk in iter(lambda: source_file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _unique_images(source_dir):
-    """Chaque photo est une fiche indépendante, même les copies identiques."""
-    images = []
+    """Retourne les photos distinctes (1 par image unique, en ignorant les copies '(1)' identiques)."""
+    unique_by_hash = {}
     for path in sorted(source_dir.rglob("*")):
         if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS:
             continue
-        images.append(path)
-    return images
+        file_hash = _file_sha256(path)
+        current = unique_by_hash.get(file_hash)
+        if current is None or ("(1)" in current.name and "(1)" not in path.name):
+            unique_by_hash[file_hash] = path
+    return sorted(unique_by_hash.values())
 
 
 def _write_template(source_dir, manifest_path, overwrite=False):
@@ -74,8 +85,8 @@ def _write_template(source_dir, manifest_path, overwrite=False):
                 "reference_sku": f"NUMBA-DIFF-{hashlib.sha256(image_path.relative_to(source_dir).as_posix().encode('utf-8')).hexdigest()[:12].upper()}",
                 "nom": f"Diffuseur NUMBA {image_path.stem}",
                 "marque": "NUMBA",
-                "prix_unitaire": "15000",
-                "stock_quantite": "5",
+                "prix_unitaire": "35000",
+                "stock_quantite": "10",
                 "seuil_alerte_stock": "1",
                 "images": image_path.relative_to(source_dir).as_posix(),
                 "est_connecte": "false",
@@ -243,8 +254,8 @@ class Command(BaseCommand):
                 raise CommandError("Utilise --write-template seul, puis complète le CSV avant --apply.")
             count = _write_template(source_dir, manifest_path, overwrite=options["force_template"])
             self.stdout.write(self.style.SUCCESS(
-                f"Manifeste créé: {manifest_path} ({count} photos, une par diffuseur). "
-                "Chaque photo, y compris les copies identiques, correspond à une fiche distincte."
+                f"Manifeste créé: {manifest_path} ({count} photos distinctes, une par diffuseur). "
+                "Chaque photo distincte correspond à une fiche diffuseur."
             ))
             return
 
@@ -295,19 +306,28 @@ class Command(BaseCommand):
                         if key in {
                             "nom", "marque", "prix_unitaire", "stock_quantite", "seuil_alerte_stock", "description",
                             "materiau", "couleur", "dimensions", "poids_grammes",
-                            "type_technologie", "capacite_reservoir_ml", "type_alimentation",
-                            "nombre_vitesses", "est_connecte", "surface_couverture_m2",
-                            "a_jeux_de_lumiere", "actif",
+                            "capacite_reservoir_ml", "nombre_vitesses", "est_connecte",
+                            "surface_couverture_m2", "a_jeux_de_lumiere", "actif",
                         }
                     }
+                    if product["type_technologie"]:
+                        values["type_technologie"] = product["type_technologie"]
+                    if product["type_alimentation"]:
+                        values["type_alimentation"] = product["type_alimentation"]
                     values.update(image_names)
+
+                    changed_fields = []
                     for field_name in IMAGE_FIELDS[1:]:
                         if field_name not in image_names and getattr(diffuseur, field_name).name:
                             setattr(diffuseur, field_name, "")
                             changed_fields.append(field_name)
-                    changed_fields = []
                     for field_name, value in values.items():
-                        if getattr(diffuseur, field_name) != value:
+                        current_value = (
+                            (getattr(diffuseur, field_name).name or "")
+                            if field_name in IMAGE_FIELDS
+                            else getattr(diffuseur, field_name)
+                        )
+                        if current_value != value:
                             setattr(diffuseur, field_name, value)
                             changed_fields.append(field_name)
 
