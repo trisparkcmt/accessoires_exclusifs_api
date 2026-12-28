@@ -2114,10 +2114,10 @@ class ImportNumbaDiffuseursTests(TestCase):
 
         manifest_path = Path(DEFAULT_SOURCE_DIR) / 'import_manifest.csv'
         distinct_images = _unique_images(DEFAULT_SOURCE_DIR)
-        self.assertEqual(len(distinct_images), 10)
+        self.assertEqual(len(distinct_images), 11)
 
         products = _validate_manifest(DEFAULT_SOURCE_DIR, manifest_path)
-        self.assertEqual(len(products), 10)
+        self.assertEqual(len(products), 11)
         for product in products:
             self.assertEqual(product['prix_unitaire'], Decimal('35000'))
             self.assertEqual(product['stock_quantite'], 10)
