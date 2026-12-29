@@ -1340,6 +1340,8 @@ class CodePromoVenteGros(models.Model):
     client = models.ForeignKey(
         'utilisateur.Client',
         on_delete=models.CASCADE,
+        null=True,
+        blank=True,
         related_name='codes_promo_vente_gros',
     )
     panier_source = models.ForeignKey(
@@ -1392,7 +1394,7 @@ class CodePromoVenteGros(models.Model):
         verbose_name_plural = 'Codes promo vente en gros'
 
     def __str__(self):
-        return f'{self.code} ({self.client})'
+        return f'{self.code} ({self.client or "Tous clients / Invité"})'
 
     def clean(self):
         super().clean()
@@ -1429,7 +1431,9 @@ class CodePromoVenteGros(models.Model):
         }[famille]
 
     def est_valide_pour_resume(self, client, quantites, commande_id=None):
-        if not self.est_actif or client != self.client:
+        if not self.est_actif:
+            return False
+        if self.client_id is not None and (client is None or client.pk != self.client_id):
             return False
         if self.commande_utilisatrice_id not in (None, commande_id):
             return False
@@ -1452,10 +1456,12 @@ class CodePromoVenteGros(models.Model):
             return False
         if not self.est_valide_pour_resume(panier.client, resume['quantites']):
             return False
-        return not Commande.objects.filter(
-            client=self.client,
+        qs = Commande.objects.filter(
             code_promo_utilise__iexact=self.code,
-        ).exclude(statut='annulée').exists()
+        ).exclude(statut='annulée')
+        if self.client_id is not None:
+            qs = qs.filter(client_id=self.client_id)
+        return not qs.exists()
 
     def calculer_remise(self, sous_totaux):
         if self.mode_remise == 'globale':
@@ -1476,7 +1482,9 @@ class CodePromoVenteGros(models.Model):
         resume = resume_commande_vente_gros(commande)
         if not resume['exclusivement_gros'] or not _toutes_lignes_gros_eligibles(commande):
             return False
-        if not self.est_actif or commande.client_id != self.client_id:
+        if not self.est_actif:
+            return False
+        if self.client_id is not None and commande.client_id != self.client_id:
             return False
         if self.commande_utilisatrice_id not in (None, commande.pk):
             return False
@@ -1486,10 +1494,12 @@ class CodePromoVenteGros(models.Model):
             commande_id=commande.pk,
         ):
             return False
-        return not Commande.objects.filter(
-            client=self.client,
+        qs = Commande.objects.filter(
             code_promo_utilise__iexact=self.code,
-        ).exclude(pk=commande.pk).exclude(statut='annulée').exists()
+        ).exclude(pk=commande.pk).exclude(statut='annulée')
+        if self.client_id is not None:
+            qs = qs.filter(client_id=self.client_id)
+        return not qs.exists()
 
     def calculer_remise_commande(self, commande):
         return self.calculer_remise(resume_commande_vente_gros(commande)['sous_totaux'])

@@ -342,3 +342,177 @@ class CodePromoVenteGrosTests(APITestCase):
         promo = CodePromoVenteGros.objects.get(pk=promo_response.data['id'])
         self.assertEqual(promo.commande_utilisatrice_id, checkout_response.data['id'])
         self.assertEqual(checkout_response.data['remise_code_promo'], '1000.00')
+
+    def test_admin_cree_code_sans_panier_ni_client_pour_achat_invite(self):
+        self.client.force_authenticate(self.admin)
+        promo_response = self.client.post(
+            self.admin_url,
+            {
+                'code': 'GROS-INVITE-001',
+                'mode_remise': 'globale',
+                'montant_global': '4000.00',
+                'min_parfums': 10,
+                'max_parfums': 15,
+            },
+            format='json',
+        )
+        self.assertEqual(promo_response.status_code, 201, promo_response.data)
+        self.assertIsNone(promo_response.data['client_id'])
+        self.assertEqual(promo_response.data['familles_autorisees'], ['parfums'])
+
+        panier_invite = Panier.objects.create(statut='actif')
+        PanierLigneParfum.objects.create(
+            panier=panier_invite,
+            parfum=self.parfum,
+            quantite=12,
+            vente_gros=True,
+            prix_unitaire_snapshot=Decimal('10000.00'),
+            sous_total=Decimal('120000.00'),
+        )
+
+        self.client.force_authenticate(user=None)
+        apply_response = self.client.post(
+            self.apply_url,
+            {'code_promo': 'GROS-INVITE-001', 'panier_id': panier_invite.id},
+            format='json',
+        )
+        self.assertEqual(apply_response.status_code, 200, apply_response.data)
+        self.assertEqual(apply_response.data['remise_montant'], '4000.00')
+        self.assertEqual(apply_response.data['total'], '116000.00')
+
+        checkout_response = self.client.post(
+            self.checkout_url,
+            {
+                'panier_id': panier_invite.id,
+                'livraison_nom_complet': 'Client Invité',
+                'livraison_telephone': '+2250700000099',
+            },
+            format='json',
+        )
+        self.assertEqual(checkout_response.status_code, 201, checkout_response.data)
+        self.assertIsNone(checkout_response.data['client'])
+        self.assertEqual(checkout_response.data['remise_code_promo'], '4000.00')
+
+        # Un deuxième panier invité ne doit plus pouvoir réutiliser le code à usage unique
+        panier_invite_2 = Panier.objects.create(statut='actif')
+        PanierLigneParfum.objects.create(
+            panier=panier_invite_2,
+            parfum=self.parfum,
+            quantite=12,
+            vente_gros=True,
+            prix_unitaire_snapshot=Decimal('10000.00'),
+            sous_total=Decimal('120000.00'),
+        )
+        reuse_response = self.client.post(
+            self.apply_url,
+            {'code_promo': 'GROS-INVITE-001', 'panier_id': panier_invite_2.id},
+            format='json',
+        )
+        self.assertEqual(reuse_response.status_code, 400)
+
+    def test_code_sans_client_reste_utilisable_par_client_connecte(self):
+        self.client.force_authenticate(self.admin)
+        promo_response = self.client.post(
+            self.admin_url,
+            {
+                'code': 'GROS-LIBRE-AUTH',
+                'mode_remise': 'globale',
+                'montant_global': '3000.00',
+                'familles_autorisees': ['parfums'],
+                'min_parfums': 10,
+                'max_parfums': 15,
+            },
+            format='json',
+        )
+        self.assertEqual(promo_response.status_code, 201, promo_response.data)
+
+        self.client.force_authenticate(self.client_user)
+        apply_response = self.client.post(
+            self.apply_url,
+            {'code_promo': 'GROS-LIBRE-AUTH', 'panier_id': self.panier.id},
+            format='json',
+        )
+        self.assertEqual(apply_response.status_code, 200, apply_response.data)
+
+        checkout_response = self.client.post(
+            self.checkout_url,
+            {
+                'panier_id': self.panier.id,
+                'livraison_nom_complet': 'Client Connecté',
+                'livraison_telephone': self.client_user.telephone,
+            },
+            format='json',
+        )
+        self.assertEqual(checkout_response.status_code, 201, checkout_response.data)
+        self.assertEqual(checkout_response.data['remise_code_promo'], '3000.00')
+
+    def test_admin_cree_code_avec_client_id_sans_panier_id(self):
+        self.client.force_authenticate(self.admin)
+        promo_response = self.client.post(
+            self.admin_url,
+            {
+                'code': 'GROS-NOMINATIF-001',
+                'client_id': self.client_user.client.id,
+                'mode_remise': 'globale',
+                'montant_global': '2500.00',
+                'min_parfums': 10,
+                'max_parfums': 15,
+            },
+            format='json',
+        )
+        self.assertEqual(promo_response.status_code, 201, promo_response.data)
+        self.assertEqual(promo_response.data['client_id'], self.client_user.client.id)
+
+        # Un utilisateur non connecté ne peut pas utiliser un code nominatif
+        panier_invite = Panier.objects.create(statut='actif')
+        PanierLigneParfum.objects.create(
+            panier=panier_invite,
+            parfum=self.parfum,
+            quantite=12,
+            vente_gros=True,
+            prix_unitaire_snapshot=Decimal('10000.00'),
+            sous_total=Decimal('120000.00'),
+        )
+        self.client.force_authenticate(user=None)
+        guest_response = self.client.post(
+            self.apply_url,
+            {'code_promo': 'GROS-NOMINATIF-001', 'panier_id': panier_invite.id},
+            format='json',
+        )
+        self.assertEqual(guest_response.status_code, 400)
+
+        # Le client ciblé peut l'utiliser
+        self.client.force_authenticate(self.client_user)
+        ok_response = self.client.post(
+            self.apply_url,
+            {'code_promo': 'GROS-NOMINATIF-001', 'panier_id': self.panier.id},
+            format='json',
+        )
+        self.assertEqual(ok_response.status_code, 200, ok_response.data)
+
+    def test_admin_cree_code_avec_panier_anonyme_sans_client(self):
+        panier_invite = Panier.objects.create(statut='actif')
+        PanierLigneParfum.objects.create(
+            panier=panier_invite,
+            parfum=self.parfum,
+            quantite=12,
+            vente_gros=True,
+            prix_unitaire_snapshot=Decimal('10000.00'),
+            sous_total=Decimal('120000.00'),
+        )
+        self.client.force_authenticate(self.admin)
+        promo_response = self.client.post(
+            self.admin_url,
+            {
+                'code': 'GROS-PANIER-ANON',
+                'panier_id': panier_invite.id,
+                'mode_remise': 'globale',
+                'montant_global': '2000.00',
+                'min_parfums': 10,
+                'max_parfums': 15,
+            },
+            format='json',
+        )
+        self.assertEqual(promo_response.status_code, 201, promo_response.data)
+        self.assertIsNone(promo_response.data['client_id'])
+        self.assertEqual(promo_response.data['familles_autorisees'], ['parfums'])

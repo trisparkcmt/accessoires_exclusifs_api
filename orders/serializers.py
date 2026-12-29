@@ -430,15 +430,16 @@ class AppliquerCodePromoSerializer(serializers.Serializer):
         if promo_gros:
             request = self.context.get('request')
             user = request.user if request else None
-            if not user or not user.is_authenticated:
-                raise serializers.ValidationError({
-                    'code_promo': 'Connectez-vous au compte auquel ce code a été attribué.'
-                })
-            client = getattr(user, 'client', None)
-            if not client or promo_gros.client_id != client.pk:
-                raise serializers.ValidationError({
-                    'code_promo': 'Ce code promo est attribué à un autre client.'
-                })
+            client = getattr(user, 'client', None) if (user and user.is_authenticated) else None
+            if promo_gros.client_id is not None:
+                if not user or not user.is_authenticated:
+                    raise serializers.ValidationError({
+                        'code_promo': 'Connectez-vous au compte auquel ce code a été attribué.'
+                    })
+                if not client or promo_gros.client_id != client.pk:
+                    raise serializers.ValidationError({
+                        'code_promo': 'Ce code promo est attribué à un autre client.'
+                    })
             if promo_gros.commande_utilisatrice_id:
                 raise serializers.ValidationError({
                     'code_promo': 'Ce code promo a déjà été utilisé.'
@@ -446,7 +447,10 @@ class AppliquerCodePromoSerializer(serializers.Serializer):
             from orders.utils import get_or_create_panier
 
             panier = get_or_create_panier(request, data.get('panier_id'))
-            if panier.client_id != client.pk or not promo_gros.est_valide_pour_panier(panier):
+            if (
+                (promo_gros.client_id is not None and panier.client_id != promo_gros.client_id)
+                or not promo_gros.est_valide_pour_panier(panier)
+            ):
                 raise serializers.ValidationError({
                     'code_promo': (
                         'Ce code ne s’applique plus : les familles ou quantités du panier '
@@ -502,8 +506,8 @@ class AppliquerCodePromoSerializer(serializers.Serializer):
 
   
 class CodePromoVenteGrosSerializer(serializers.ModelSerializer):
-    panier_id = serializers.IntegerField(write_only=True)
-    client_id = serializers.IntegerField(read_only=True)
+    panier_id = serializers.IntegerField(write_only=True, required=False, allow_null=True)
+    client_id = serializers.IntegerField(required=False, allow_null=True)
 
     class Meta:
         model = CodePromoVenteGros
@@ -531,8 +535,6 @@ class CodePromoVenteGrosSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = [
             'id',
-            'client_id',
-            'familles_autorisees',
             'commande_utilisatrice',
             'date_creation',
             'date_modification',
@@ -540,7 +542,22 @@ class CodePromoVenteGrosSerializer(serializers.ModelSerializer):
         extra_kwargs = {
             'code': {'required': False, 'allow_blank': True},
             'est_actif': {'required': False, 'default': True},
+            'familles_autorisees': {'required': False},
         }
+
+    def validate_familles_autorisees(self, value):
+        if value in (None, []):
+            return []
+        if not isinstance(value, list):
+            raise serializers.ValidationError('familles_autorisees doit être une liste.')
+        valid = {'parfums', 'huiles', 'essences'}
+        cleaned = []
+        for item in value:
+            if item not in valid:
+                raise serializers.ValidationError(f"Famille invalide : {item}.")
+            if item not in cleaned:
+                cleaned.append(item)
+        return cleaned
 
     def validate_code(self, value):
         code = value.strip().upper()
@@ -557,40 +574,76 @@ class CodePromoVenteGrosSerializer(serializers.ModelSerializer):
         return code
 
     def validate(self, attrs):
-        panier_id = attrs.pop('panier_id')
-        try:
-            panier = Panier.objects.select_related('client').get(
-                pk=panier_id,
-                statut='actif',
-            )
-        except Panier.DoesNotExist as exc:
-            raise serializers.ValidationError({
-                'panier_id': 'Panier actif introuvable.'
-            }) from exc
-        if not panier.client_id:
-            raise serializers.ValidationError({
-                'panier_id': 'Le panier doit être lié à un compte client pour émettre un code à usage unique.'
-            })
+        panier_id = attrs.pop('panier_id', None)
+        client_id = attrs.pop('client_id', None)
 
-        resume = resume_panier_vente_gros(panier)
-        if not resume['exclusivement_gros']:
-            raise serializers.ValidationError({
-                'panier_id': 'Le code ne peut être émis que pour un panier composé uniquement d’articles en gros.'
-            })
+        panier = None
+        resume = None
+        if panier_id is not None:
+            try:
+                panier = Panier.objects.select_related('client').get(
+                    pk=panier_id,
+                    statut='actif',
+                )
+            except Panier.DoesNotExist as exc:
+                raise serializers.ValidationError({
+                    'panier_id': 'Panier actif introuvable.'
+                }) from exc
 
-        familles = [
-            name for name, quantity in resume['quantites'].items() if quantity > 0
-        ]
+            resume = resume_panier_vente_gros(panier)
+            if not resume['exclusivement_gros']:
+                raise serializers.ValidationError({
+                    'panier_id': 'Le code ne peut être émis que pour un panier composé uniquement d’articles en gros.'
+                })
+
+        from utilisateur.models import Client
+
+        client = None
+        if client_id is not None:
+            try:
+                client = Client.objects.get(pk=client_id)
+            except Client.DoesNotExist as exc:
+                raise serializers.ValidationError({
+                    'client_id': 'Client introuvable.'
+                }) from exc
+            if panier is not None and panier.client_id and panier.client_id != client.pk:
+                raise serializers.ValidationError({
+                    'client_id': 'Ce client ne correspond pas au client du panier fourni.'
+                })
+        elif panier is not None and panier.client_id:
+            client = panier.client
+
         range_fields = {
             'parfums': ('min_parfums', 'max_parfums'),
             'huiles': ('min_huiles', 'max_huiles'),
             'essences': ('min_essences_litres', 'max_essences_litres'),
         }
+        familles_from_input = attrs.get('familles_autorisees')
+        if panier is not None:
+            familles = [
+                name for name, quantity in resume['quantites'].items() if quantity > 0
+            ]
+        elif familles_from_input:
+            familles = familles_from_input
+        else:
+            familles = [
+                famille
+                for famille, (min_field, max_field) in range_fields.items()
+                if attrs.get(min_field) is not None or attrs.get(max_field) is not None
+            ]
+
+        if not familles:
+            raise serializers.ValidationError({
+                'familles_autorisees': (
+                    'Précisez au moins une famille autorisée (parfums, huiles ou essences) '
+                    'avec ses quantités minimale et maximale, ou fournissez un panier_id.'
+                )
+            })
+
         for famille in familles:
             min_field, max_field = range_fields[famille]
             minimum = attrs.get(min_field)
             maximum = attrs.get(max_field)
-            quantity = resume['quantites'][famille]
             if minimum is None or maximum is None:
                 raise serializers.ValidationError({
                     min_field: f"Définissez une quantité minimale et maximale pour la famille {famille}."
@@ -599,13 +652,15 @@ class CodePromoVenteGrosSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({
                     max_field: 'La quantité maximale doit être supérieure ou égale à la quantité minimale.'
                 })
-            if not minimum <= quantity <= maximum:
-                raise serializers.ValidationError({
-                    min_field: (
-                        f"Le panier contient {quantity} pour {famille}; "
-                        f"la plage configurée est {minimum} à {maximum}."
-                    )
-                })
+            if resume is not None:
+                quantity = resume['quantites'][famille]
+                if not minimum <= quantity <= maximum:
+                    raise serializers.ValidationError({
+                        min_field: (
+                            f"Le panier contient {quantity} pour {famille}; "
+                            f"la plage configurée est {minimum} à {maximum}."
+                        )
+                    })
 
         mode = attrs.get('mode_remise')
         if mode == 'globale':
@@ -623,7 +678,7 @@ class CodePromoVenteGrosSerializer(serializers.ModelSerializer):
                 })
 
         attrs['panier_source'] = panier
-        attrs['client'] = panier.client
+        attrs['client'] = client
         attrs['familles_autorisees'] = familles
         return attrs
 
