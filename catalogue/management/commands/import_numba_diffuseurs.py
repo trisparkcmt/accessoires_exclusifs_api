@@ -279,7 +279,8 @@ class Command(BaseCommand):
                 with transaction.atomic():
                     image_names = {}
                     for field_name, (relative_path, image_path) in zip(IMAGE_FIELDS, product["images"]):
-                        storage_name = f"diffuseurs/numba/{relative_path}"
+                        image_hash = _file_sha256(image_path)[:10]
+                        storage_name = f"diffuseurs/numba/{image_hash}_{image_path.name}"
                         if not default_storage.exists(storage_name):
                             with image_path.open("rb") as source_file:
                                 storage_name = default_storage.save(
